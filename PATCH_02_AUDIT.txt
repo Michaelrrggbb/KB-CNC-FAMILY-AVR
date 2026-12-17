@@ -1,0 +1,3567 @@
+========== PROJECT STRUCTURE ==========
+
+FullName                                                               Length
+--------                                                               ------
+C:\Projects\KB_CNC_FAMILY\src\main.cpp                                  31539
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp                 2324
+C:\Projects\KB_CNC_FAMILY\src\gcode\gcode_parser.cpp                    10668
+C:\Projects\KB_CNC_FAMILY\src\motion\arc_interpolator.cpp                4616
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp           2566
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp    13868
+C:\Projects\KB_CNC_FAMILY\src\motion\motion_engine.cpp                   7985
+C:\Projects\KB_CNC_FAMILY\src\motion\motion_planner.cpp                  9724
+C:\Projects\KB_CNC_FAMILY\src\motion\motion_profile.cpp                  6978
+C:\Projects\KB_CNC_FAMILY\src\system\controller.cpp                      1570
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h                3821
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h                          1560
+C:\Projects\KB_CNC_FAMILY\include\drivers\driver_manager.h                857
+C:\Projects\KB_CNC_FAMILY\include\gcode\gcode_parser.h                   1720
+C:\Projects\KB_CNC_FAMILY\include\motion\arc_interpolator.h              1918
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_motion_executor.h          465
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h   4327
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_engine.h                 2728
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_event.h                   741
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_event_executor.h         1448
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_executor.h                874
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_planner.h                 814
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_profile.h                3507
+C:\Projects\KB_CNC_FAMILY\include\motion\motion_types.h                  2082
+C:\Projects\KB_CNC_FAMILY\include\system\controller.h                     512
+C:\Projects\KB_CNC_FAMILY\include\system\controller_state.h               600
+
+
+
+
+========== PLATFORMIO.INI ==========
+[env:esp32-s3]
+platform = espressif32
+board = esp32-s3-devkitc-1
+framework = arduino
+
+monitor_speed = 115200
+upload_speed = 460800
+
+build_flags =
+    -D CORE_DEBUG_LEVEL=0
+    -D ARDUINO_USB_MODE=0
+    -D ARDUINO_USB_CDC_ON_BOOT=0
+    -std=gnu++17
+
+build_unflags =
+    -std=gnu++11
+    -std=gnu++14
+[env:mega2560]
+platform = atmelavr
+board = megaatmega2560
+framework = arduino
+
+board_build.f_cpu = 16000000L
+
+monitor_speed = 115200
+upload_speed = 115200
+
+build_unflags =
+    -std=gnu++11
+    -std=gnu++14
+    -std=gnu++17
+
+build_flags =
+    -std=gnu++11
+
+
+========== FILE: src\main.cpp ==========
+#include <Arduino.h>
+#include <math.h>
+#include <string.h>
+#include "config/pins.h"
+#include "config/machine_config.h"
+#include "gcode/gcode_parser.h"
+#include "motion/motion_types.h"
+#include "motion/motion_event.h"
+#include "motion/motion_engine.h"
+#include "motion/arc_interpolator.h"
+#include "motion/esp32_timer_motion_executor.h"
+using namespace KB::Config;
+using namespace KB::GCode;
+using namespace KB::Motion;
+// ============================================================
+// KB CNC v2.5
+// G-code console + MotionEngine + Hardware Timer Executor
+//
+// Поддерживаемые команды:
+//
+// G0 — быстрое перемещение
+// G1 — линейное перемещение
+// G2 — дуга по часовой стрелке (XY, I/J)
+// G3 — дуга против часовой стрелки (XY, I/J)
+// G20 — дюймы
+// G21 — миллиметры
+// G90 — абсолютные координаты
+// G91 — относительные координаты
+// G92 — установка текущих координат
+//
+// M17 — включить драйверы
+// M18 — выключить драйверы
+// M114 — вывести координаты
+//
+// Пример:
+//
+// G21
+// G90
+// M17
+// G1 X0.1 Y0.1 Z0.1 F5
+// G1 X0 Y0 Z0 F5
+// M114
+// M18
+//
+// Важно:
+// Координаты пока программные. Homing и концевые
+// выключатели ещё не реализованы.
+// ============================================================
+// -------------------- Объекты системы -----------------------
+static GCodeParser gcodeParser;
+static MotionEngine motionEngine;
+static ArcInterpolator arcInterpolator;
+static Esp32TimerMotionExecutor timerExecutor;
+// -------------------- Serial Console ------------------------
+static constexpr uint32_t SERIAL_BAUD = 115200;
+static constexpr size_t LINE_BUFFER_SIZE = 128;
+static constexpr uint8_t COMMAND_QUEUE_CAPACITY = 16;
+static char lineBuffer[LINE_BUFFER_SIZE];
+// Очередь строк G-code: позволяет передавать программу целиком.
+// Команды исполняются строго по одной, следующая стартует только
+// после полного завершения предыдущего движения.
+static char commandQueue[COMMAND_QUEUE_CAPACITY][LINE_BUFFER_SIZE];
+static uint32_t commandQueueLineNumber[COMMAND_QUEUE_CAPACITY]{};
+static uint32_t serialLineNumber = 0;
+static uint32_t commandsAccepted = 0;
+static uint32_t commandsRejected = 0;
+static uint32_t commandsExecuted = 0;
+static uint32_t queueHighWatermark = 0;
+static uint32_t parserErrors = 0;
+static uint32_t arcCommandsAccepted = 0;
+static uint32_t arcCommandsRejected = 0;
+static uint8_t commandQueueHead = 0;
+static uint8_t commandQueueTail = 0;
+static uint8_t commandQueueCount = 0;
+static size_t lineLength = 0;
+// После переполнения буфера отбрасываем ВСЮ оставшуюся строку
+// до символа перевода строки. Иначе её хвост мог бы стать
+// отдельной, потенциально исполняемой G-code-командой.
+static bool discardingLine = false;
+// -------------------- Состояние координат -------------------
+static Position currentPosition{0.0f, 0.0f, 0.0f};
+static Position targetPosition{0.0f, 0.0f, 0.0f};
+// true означает только то, что программная координата согласована
+// с последней штатно завершённой траекторией. Это НЕ homing и НЕ
+// подтверждённая машинная координата. После сбоя/abort координаты
+// становятся неизвестными до реализации homing.
+static bool positionKnown = true;
+static bool absoluteMode = true;
+static bool millimetersMode = true;
+// Внутренние координаты и подача всегда хранятся в мм и мм/мин.
+static float modalFeedRate = 5.0f;
+static constexpr float INCH_TO_MM = 25.4f;
+// -------------------- Состояние движения --------------------
+static bool motionActive = false;
+static bool driversEnabled = false;
+static bool directions[3] = {false, false, false};
+static uint32_t generatedEvents = 0;
+static bool engineInputFinished = false;
+static bool executorNeedsReset = false;
+// Состояние последовательного исполнения дуги.
+// Каждый сегмент проходит через штатные MotionEngine и Timer Executor.
+static bool arcActive = false;
+static uint16_t arcNextSegment = 1;
+static float arcFeedRate = 0.0f;
+static constexpr float ARC_CHORD_TOLERANCE_MM = 0.25f;
+static constexpr uint16_t ARC_MAX_SEGMENTS = 512;
+static constexpr uint32_t QUEUE_PREFILL = 96;
+static constexpr uint32_t QUEUE_REFILL_LEVEL = 48;
+// ============================================================
+// Вспомогательные функции
+// ============================================================
+static void printPosition()
+{
+if (!positionKnown)
+{
+Serial.println("X:? Y:? Z:? (position unknown; homing required)");
+return;
+}
+
+Serial.print("X:");
+Serial.print(currentPosition.x, 4);
+Serial.print(" Y:");
+Serial.print(currentPosition.y, 4);
+Serial.print(" Z:");
+Serial.println(currentPosition.z, 4);
+}
+static void printError(const char* message)
+{
+Serial.print("error: ");
+Serial.println(message);
+}
+static bool enqueueCommandLine(const char* line, uint32_t sourceLine)
+{
+    if (commandQueueCount >= COMMAND_QUEUE_CAPACITY)
+        return false;
+
+    strncpy(commandQueue[commandQueueTail], line, LINE_BUFFER_SIZE - 1);
+    commandQueueLineNumber[commandQueueTail] = sourceLine;
+    commandQueue[commandQueueTail][LINE_BUFFER_SIZE - 1] = '\0';
+    commandQueueTail = static_cast<uint8_t>(
+        (commandQueueTail + 1) % COMMAND_QUEUE_CAPACITY);
+    ++commandQueueCount;
+    ++commandsAccepted;
+    if (commandQueueCount > queueHighWatermark)
+        queueHighWatermark = commandQueueCount;
+    return true;
+}
+static bool dequeueCommandLine(char* destination, uint32_t& sourceLine)
+{
+    if (commandQueueCount == 0)
+        return false;
+
+    strncpy(destination, commandQueue[commandQueueHead], LINE_BUFFER_SIZE);
+    sourceLine = commandQueueLineNumber[commandQueueHead];
+    destination[LINE_BUFFER_SIZE - 1] = '\0';
+    commandQueueHead = static_cast<uint8_t>(
+        (commandQueueHead + 1) % COMMAND_QUEUE_CAPACITY);
+    --commandQueueCount;
+    return true;
+}
+static void setDrivers(bool enabled)
+{
+digitalWrite(
+Pins::ENABLE,
+enabled ? Pins::ENABLE_ON : Pins::ENABLE_OFF
+);
+driversEnabled = enabled;
+}
+// ============================================================
+// Заполнение очереди событий движения
+//
+// MotionEngine формирует события в основном потоке.
+// Timer Executor выдаёт STEP через аппаратный таймер.
+//
+// ISR не выполняет расчёты траектории.
+// ============================================================
+static bool fillMotionQueue(uint32_t targetQueueSize)
+{
+while (
+timerExecutor.queuedEvents() < targetQueueSize &&
+!engineInputFinished
+)
+{
+MotionEvent event{};
+if (!motionEngine.nextEvent(event))
+{
+// Отсутствие события является штатным завершением только тогда,
+// когда MotionEngine явно перешёл в Completed. Fault/Aborted/любое
+// другое состояние нельзя маскировать как успешный конец траектории.
+if (motionEngine.state() == MotionEngineState::Completed)
+{
+engineInputFinished = true;
+timerExecutor.finishInput();
+break;
+}
+
+Serial.print("error: MotionEngine stopped unexpectedly. State: ");
+Serial.println(static_cast<uint8_t>(motionEngine.state()));
+timerExecutor.abort();
+return false;
+}
+if (!event.valid)
+{
+printError("MotionEngine generated invalid event");
+motionEngine.abort();
+timerExecutor.abort();
+return false;
+}
+if (!timerExecutor.enqueue(event))
+{
+// Очередь могла заполниться между проверкой
+// и добавлением события. Попробуем позже.
+break;
+}
+generatedEvents++;
+// Если сформированы все события плана,
+// сообщаем исполнителю, что новых событий не будет.
+if (generatedEvents >= motionEngine.totalSteps())
+{
+engineInputFinished = true;
+timerExecutor.finishInput();
+break;
+}
+}
+return true;
+}
+// ============================================================
+// Запуск нового перемещения
+// ============================================================
+// Отбрасывает частично подготовленную очередь, если ошибка возникла
+// ДО запуска таймера. Физического движения в этом случае ещё не было.
+static void discardPreparedMotion()
+{
+    if (!timerExecutor.reset())
+    {
+        // Следующая команда обязана повторить reset перед заполнением.
+        executorNeedsReset = true;
+        printError("Could not clear prepared motion queue");
+        return;
+    }
+
+    executorNeedsReset = false;
+}
+
+static bool startMotion(const MotionCommand& command)
+{
+if (motionActive)
+{
+printError("Motion is already running");
+return false;
+}
+if (!positionKnown)
+{
+printError("Position is unknown. Homing is required before motion.");
+return false;
+}
+if (!driversEnabled)
+{
+printError("Drivers are disabled. Send M17 first.");
+return false;
+}
+// После завершения предыдущего движения
+// подготавливаем Timer Executor к новой очереди.
+if (executorNeedsReset)
+{
+if (!timerExecutor.reset())
+{
+printError("Timer Executor reset failed");
+return false;
+}
+executorNeedsReset = false;
+}
+// Сбрасываем состояние генерации событий.
+generatedEvents = 0;
+engineInputFinished = false;
+// Подготавливаем траекторию.
+if (!motionEngine.prepare(currentPosition, command))
+{
+printError("MotionEngine preparation failed");
+return false;
+}
+// Получаем направления осей.
+if (!motionEngine.getDirections(directions))
+{
+printError("Cannot get motion directions");
+return false;
+}
+targetPosition = command.target;
+// Предварительно заполняем очередь.
+if (!fillMotionQueue(QUEUE_PREFILL))
+{
+    // Таймер ещё не запущен: очищаем частично заполненную очередь,
+    // чтобы следующая команда не исполнила остатки старого плана.
+    discardPreparedMotion();
+    printError("Failed to prepare motion queue; no movement was started");
+    return false;
+}
+if (generatedEvents == 0)
+{
+    discardPreparedMotion();
+    printError("Motion contains no events");
+    return false;
+}
+// Запускаем аппаратное исполнение.
+if (!timerExecutor.start(directions))
+{
+printError("Timer Executor start failed");
+// При неудачном старте консервативно запрещаем дальнейшее
+// позиционирование: состояние аппаратного исполнителя требует
+// отдельного восстановления/проверки.
+positionKnown = false;
+setDrivers(false);
+executorNeedsReset = true;
+return false;
+}
+motionActive = true;
+Serial.print("Motion started. Events: ");
+Serial.println(motionEngine.totalSteps());
+Serial.print("Distance: ");
+Serial.print(motionEngine.totalDistanceMm(), 4);
+Serial.println(" mm");
+Serial.print("Estimated time: ");
+Serial.print(motionEngine.totalTimeSeconds(), 3);
+Serial.println(" s");
+return true;
+}
+// ============================================================
+// Запуск следующего сегмента подготовленной дуги.
+// Каждый сегмент выполняется штатным линейным ядром.
+// ============================================================
+static bool startNextArcSegment()
+{
+    if (!arcActive || arcNextSegment > arcInterpolator.segmentCount())
+        return false;
+
+    Position segmentTarget{};
+    if (!arcInterpolator.point(arcNextSegment, segmentTarget))
+    {
+        arcActive = false;
+        printError("Arc interpolator failed to provide a segment");
+        return false;
+    }
+
+    MotionCommand segment{};
+    segment.target = segmentTarget;
+    segment.feedRate = arcFeedRate;
+    segment.rapid = false;
+
+    if (!startMotion(segment))
+    {
+        arcActive = false;
+        printError("Could not start next arc segment");
+        return false;
+    }
+
+    ++arcNextSegment;
+    return true;
+}
+// ============================================================
+// Обработка завершения движения и ошибок
+// ============================================================
+static void updateMotion()
+{
+if (!motionActive)
+return;
+// Пока очередь не заполнена, производим новые события.
+if (
+!engineInputFinished &&
+timerExecutor.queuedEvents() <= QUEUE_REFILL_LEVEL
+)
+{
+if (!fillMotionQueue(QUEUE_PREFILL))
+{
+// Движение уже могло физически начаться, поэтому координаты
+// после ошибки генерации больше нельзя считать достоверными.
+positionKnown = false;
+arcActive = false;
+timerExecutor.abort();
+setDrivers(false);
+motionActive = false;
+executorNeedsReset = true;
+printError("Motion queue generation failed; position is now unknown");
+return;
+}
+}
+const TimerExecutorState state = timerExecutor.state();
+if (state == TimerExecutorState::Completed)
+{
+currentPosition = targetPosition;
+motionActive = false;
+executorNeedsReset = true;
+
+// Если это промежуточный сегмент дуги, сразу подготавливаем
+// следующий. Между сегментами контроллер может кратковременно
+// остановиться: look-ahead пока не реализован.
+if (arcActive && arcNextSegment <= arcInterpolator.segmentCount())
+{
+    if (!startNextArcSegment())
+    {
+        arcActive = false;
+        Serial.println("error: Arc interrupted between segments");
+        printPosition();
+    }
+    return;
+}
+
+arcActive = false;
+Serial.println("ok");
+Serial.println("Motion completed.");
+printPosition();
+return;
+}
+if (state == TimerExecutorState::Fault)
+{
+Serial.print("error: Timer Executor fault. Code: ");
+Serial.println(
+static_cast<uint8_t>(timerExecutor.lastError())
+);
+positionKnown = false;
+arcActive = false;
+setDrivers(false);
+motionActive = false;
+executorNeedsReset = true;
+printError("Position is unknown; homing is required");
+return;
+}
+if (state == TimerExecutorState::Aborted)
+{
+Serial.println("error: Motion aborted");
+positionKnown = false;
+arcActive = false;
+setDrivers(false);
+motionActive = false;
+executorNeedsReset = true;
+printError("Position is unknown; homing is required");
+}
+}
+// ============================================================
+// Преобразование G-code координат в целевую позицию
+// ============================================================
+static Position calculateTarget(const GCodeCommand& command)
+{
+Position target = currentPosition;
+if (absoluteMode)
+{
+if (command.hasX)
+target.x = command.x * (millimetersMode ? 1.0f : INCH_TO_MM);
+if (command.hasY)
+target.y = command.y * (millimetersMode ? 1.0f : INCH_TO_MM);
+if (command.hasZ)
+target.z = command.z * (millimetersMode ? 1.0f : INCH_TO_MM);
+}
+else
+{
+if (command.hasX)
+target.x += command.x * (millimetersMode ? 1.0f : INCH_TO_MM);
+if (command.hasY)
+target.y += command.y * (millimetersMode ? 1.0f : INCH_TO_MM);
+if (command.hasZ)
+target.z += command.z * (millimetersMode ? 1.0f : INCH_TO_MM);
+}
+return target;
+}
+// ============================================================
+// Обработка одной G-code команды
+// ============================================================
+static const char* gcodeErrorName(GCodeError error)
+{
+    switch (error)
+    {
+    case GCodeError::None: return "NONE";
+    case GCodeError::EmptyLine: return "EMPTY_LINE";
+    case GCodeError::InvalidCommand: return "INVALID_COMMAND";
+    case GCodeError::InvalidNumber: return "INVALID_NUMBER";
+    case GCodeError::UnsupportedCommand: return "UNSUPPORTED_COMMAND";
+    default: return "UNKNOWN";
+    }
+}
+
+static void printCommandError(uint32_t sourceLine, const char* line,
+                              const char* reason)
+{
+    ++commandsRejected;
+    Serial.print("!! ERROR LINE=");
+    Serial.print(sourceLine);
+    Serial.print(" REASON=");
+    Serial.print(reason);
+    Serial.print(" COMMAND=\"");
+    Serial.print(line);
+    Serial.println("\"");
+}
+
+static void processGCode(const char* line, uint32_t sourceLine)
+{
+GCodeCommand parsed{};
+if (!gcodeParser.parse(line, parsed))
+{
+// Пустая строка не является ошибкой консоли.
+if (gcodeParser.lastError() == GCodeError::EmptyLine)
+return;
+++parserErrors;
+printCommandError(sourceLine, line, gcodeErrorName(gcodeParser.lastError()));
+Serial.print("PARSER_CODE: ");
+Serial.println(static_cast<uint8_t>(gcodeParser.lastError()));
+return;
+}
+// Не принимаем новые команды движения,
+// пока предыдущая команда не завершена.
+if (motionActive)
+{
+printError("Controller is busy");
+return;
+}
+switch (parsed.type)
+{
+// ----------------------------------------------------
+// G0 — быстрое перемещение
+// ----------------------------------------------------
+case GCodeType::RapidMove:
+{
+MotionCommand command{};
+command.target = calculateTarget(parsed);
+command.feedRate = Machine::MAX_FEED;
+command.rapid = true;
+startMotion(command);
+break;
+}
+// ----------------------------------------------------
+// G1 — линейное перемещение
+// G2 — дуга по часовой стрелке (XY, I/J)
+// G3 — дуга против часовой стрелки (XY, I/J)
+// ----------------------------------------------------
+case GCodeType::LinearMove:
+{
+if (parsed.hasF)
+{
+    // В G-code F задаётся в текущих единицах за минуту.
+    // MotionPlanner принимает мм/мин, поэтому переводим сразу.
+    const float requestedFeed = parsed.feedRate *
+        (millimetersMode ? 1.0f : INCH_TO_MM);
+
+    if (!std::isfinite(requestedFeed) ||
+        requestedFeed <= 0.0f ||
+        requestedFeed > Machine::MAX_FEED)
+    {
+        printError("Feed rate exceeds configured machine limit");
+        break;
+    }
+
+    modalFeedRate = requestedFeed;
+}
+MotionCommand command{};
+command.target = calculateTarget(parsed);
+command.feedRate = modalFeedRate;
+command.rapid = false;
+startMotion(command);
+break;
+}
+// ----------------------------------------------------
+// G2 / G3 — круговая интерполяция в плоскости XY
+// I/J задают смещение центра относительно начала дуги.
+// ----------------------------------------------------
+case GCodeType::ArcClockwise:
+case GCodeType::ArcCounterClockwise:
+{
+    if (!positionKnown)
+    {
+        printError("Position is unknown. Homing is required before motion.");
+        break;
+    }
+    if (!driversEnabled)
+    {
+        printError("Drivers are disabled. Send M17 first.");
+        break;
+    }
+
+    if (parsed.hasF)
+    {
+        const float requestedFeed = parsed.feedRate *
+            (millimetersMode ? 1.0f : INCH_TO_MM);
+        if (!std::isfinite(requestedFeed) || requestedFeed <= 0.0f ||
+            requestedFeed > Machine::MAX_FEED)
+        {
+            printError("Feed rate exceeds configured machine limit");
+            break;
+        }
+        modalFeedRate = requestedFeed;
+    }
+
+    ArcDefinition definition{};
+    definition.start = currentPosition;
+    definition.target = calculateTarget(parsed);
+    const float unitScale = millimetersMode ? 1.0f : INCH_TO_MM;
+    definition.offsetI = parsed.hasI ? parsed.i * unitScale : 0.0f;
+    definition.offsetJ = parsed.hasJ ? parsed.j * unitScale : 0.0f;
+    definition.direction = parsed.type == GCodeType::ArcClockwise
+        ? ArcDirection::Clockwise
+        : ArcDirection::CounterClockwise;
+    definition.chordToleranceMm = ARC_CHORD_TOLERANCE_MM;
+    definition.maxSegments = ARC_MAX_SEGMENTS;
+
+    if (!arcInterpolator.prepare(definition))
+    {
+        ++arcCommandsRejected;
+        Serial.print("ARC_ERROR: CODE=");
+        Serial.print(static_cast<uint8_t>(arcInterpolator.lastError()));
+        Serial.print(" LINE=");
+        Serial.print(sourceLine);
+        Serial.print(" COMMAND=\"");
+        Serial.print(line);
+        Serial.println("\"");
+        break;
+    }
+    ++arcCommandsAccepted;
+
+    arcFeedRate = modalFeedRate;
+    arcNextSegment = 1;
+    arcActive = true;
+    Serial.print("Arc prepared. Segments: ");
+    Serial.print(arcInterpolator.segmentCount());
+    Serial.print(" Length: ");
+    Serial.print(arcInterpolator.lengthMm(), 3);
+    Serial.println(" mm");
+
+    if (!startNextArcSegment())
+    {
+        arcActive = false;
+        printError("Arc start failed");
+    }
+    break;
+}
+// ----------------------------------------------------
+// G20 — дюймы
+// ----------------------------------------------------
+case GCodeType::SetInches:
+{
+millimetersMode = false;
+Serial.println("ok");
+Serial.println("Units: inch");
+break;
+}
+// ----------------------------------------------------
+// G21 — миллиметры
+// ----------------------------------------------------
+case GCodeType::SetMillimeters:
+{
+millimetersMode = true;
+Serial.println("ok");
+Serial.println("Units: mm");
+break;
+}
+// ----------------------------------------------------
+// G90 — абсолютное позиционирование
+// ----------------------------------------------------
+case GCodeType::SetAbsolutePositioning:
+{
+absoluteMode = true;
+Serial.println("ok");
+Serial.println("Positioning: absolute");
+break;
+}
+// ----------------------------------------------------
+// G91 — относительное позиционирование
+// ----------------------------------------------------
+case GCodeType::SetRelativePositioning:
+{
+absoluteMode = false;
+Serial.println("ok");
+Serial.println("Positioning: relative");
+break;
+}
+// ----------------------------------------------------
+// G92 — установка текущих координат
+//
+// Физического движения не происходит.
+// ----------------------------------------------------
+case GCodeType::SetPosition:
+{
+// G92 меняет только программное смещение. Он не определяет
+// физическое положение осей и потому не восстанавливает
+// достоверность координат после аварии/прерывания.
+if (!positionKnown)
+{
+printError("G92 cannot recover unknown machine position; homing is required");
+break;
+}
+const float unitScale = millimetersMode ? 1.0f : INCH_TO_MM;
+Position newPosition = currentPosition;
+if (parsed.hasX)
+newPosition.x = parsed.x * unitScale;
+if (parsed.hasY)
+newPosition.y = parsed.y * unitScale;
+if (parsed.hasZ)
+newPosition.z = parsed.z * unitScale;
+
+if (!std::isfinite(newPosition.x) ||
+    !std::isfinite(newPosition.y) ||
+    !std::isfinite(newPosition.z))
+{
+    printError("G92 coordinate conversion overflow");
+    break;
+}
+
+currentPosition = newPosition;
+Serial.println("ok");
+printPosition();
+break;
+}
+// ----------------------------------------------------
+// M17 — включить драйверы
+// ----------------------------------------------------
+case GCodeType::EnableDrivers:
+{
+setDrivers(true);
+Serial.println("ok");
+Serial.println("Drivers enabled");
+break;
+}
+// ----------------------------------------------------
+// M18 — выключить драйверы
+// ----------------------------------------------------
+case GCodeType::DisableDrivers:
+{
+setDrivers(false);
+Serial.println("ok");
+Serial.println("Drivers disabled");
+break;
+}
+// ----------------------------------------------------
+// M114 — вывести координаты
+// ----------------------------------------------------
+case GCodeType::ReportPosition:
+{
+    Serial.println("BEGIN:M114");
+    Serial.print("POSITION_KNOWN:");
+    Serial.println(positionKnown ? "YES_SOFTWARE_ONLY" : "NO");
+    printPosition();
+    Serial.print("MOTION_ACTIVE:");
+    Serial.println(motionActive ? "YES" : "NO");
+    Serial.print("ARC_ACTIVE:");
+    Serial.println(arcActive ? "YES" : "NO");
+    Serial.print("DRIVERS_ENABLED:");
+    Serial.println(driversEnabled ? "YES" : "NO");
+    Serial.print("QUEUE_USED:");
+    Serial.println(commandQueueCount);
+    Serial.print("QUEUE_FREE:");
+    Serial.println(COMMAND_QUEUE_CAPACITY - commandQueueCount);
+    Serial.println("END:M114");
+    Serial.println("ok");
+    break;
+}
+// ----------------------------------------------------
+// M115 — сведения о контроллере и активной конфигурации
+// ----------------------------------------------------
+case GCodeType::ReportController:
+{
+    // Машиночитаемый handshake. Имена полей и префиксы KB_* являются
+    // стабильной основой будущего протокола KB MASTER.
+    Serial.println("BEGIN:KB_CONTROLLER");
+    Serial.println("KB_PROTOCOL:1");
+    Serial.println("FIRMWARE:KB_CNC");
+    Serial.println("FIRMWARE_VERSION:2.5");
+    Serial.println("FIRMWARE_PATCH:07-10");
+    Serial.println("MCU:ESP32-S3");
+    Serial.println("AXES:XYZ");
+    Serial.println("UNITS_INTERNAL:MM");
+    Serial.println("FEED_UNITS:MM_PER_MIN");
+    Serial.print("MAX_FEED_MM_MIN:"); Serial.println(Machine::MAX_FEED, 2);
+    Serial.print("STEPS_PER_MM_X:"); Serial.println(Machine::STEPS_PER_MM_AXIS[0], 6);
+    Serial.print("STEPS_PER_MM_Y:"); Serial.println(Machine::STEPS_PER_MM_AXIS[1], 6);
+    Serial.print("STEPS_PER_MM_Z:"); Serial.println(Machine::STEPS_PER_MM_AXIS[2], 6);
+    Serial.print("ARC_CHORD_TOLERANCE_MM:"); Serial.println(ARC_CHORD_TOLERANCE_MM, 3);
+    Serial.print("ARC_MAX_SEGMENTS:"); Serial.println(ARC_MAX_SEGMENTS);
+    Serial.print("COMMAND_QUEUE_CAPACITY:"); Serial.println(COMMAND_QUEUE_CAPACITY);
+    Serial.print("COMMAND_QUEUE_USED:"); Serial.println(commandQueueCount);
+    Serial.print("COMMAND_QUEUE_FREE:"); Serial.println(COMMAND_QUEUE_CAPACITY - commandQueueCount);
+    Serial.print("QUEUE_HIGH_WATERMARK:"); Serial.println(queueHighWatermark);
+    Serial.print("COMMANDS_ACCEPTED:"); Serial.println(commandsAccepted);
+    Serial.print("COMMANDS_REJECTED:"); Serial.println(commandsRejected);
+    Serial.print("COMMANDS_EXECUTED:"); Serial.println(commandsExecuted);
+    Serial.print("PARSER_ERRORS:"); Serial.println(parserErrors);
+    Serial.print("ARC_ACCEPTED:"); Serial.println(arcCommandsAccepted);
+    Serial.print("ARC_REJECTED:"); Serial.println(arcCommandsRejected);
+    Serial.print("MOTION_ACTIVE:"); Serial.println(motionActive ? "1" : "0");
+    Serial.print("ARC_ACTIVE:"); Serial.println(arcActive ? "1" : "0");
+    Serial.print("DRIVERS_ENABLED:"); Serial.println(driversEnabled ? "1" : "0");
+    Serial.print("POSITION_KNOWN:"); Serial.println(positionKnown ? "1" : "0");
+    Serial.println("HOMING:NOT_IMPLEMENTED");
+    Serial.println("SOFT_LIMITS:NOT_IMPLEMENTED");
+    Serial.println("SPINDLE_CONTROL:NOT_IMPLEMENTED");
+    Serial.println("CAPABILITIES:G0,G1,G2,G3,G20,G21,G90,G91,G92,M17,M18,M114,M115");
+    Serial.println("END:KB_CONTROLLER");
+    Serial.println("ok");
+    break;
+}
+default:
+{
+printError("Unsupported G-code command");
+break;
+}
+}
+}
+// ============================================================
+// Выполнение следующей строки из очереди.
+// Пока движение активно, очередь только накапливается.
+// ============================================================
+static void processNextQueuedCommand()
+{
+    if (motionActive || commandQueueCount == 0)
+        return;
+
+    char commandLine[LINE_BUFFER_SIZE]{};
+    uint32_t sourceLine = 0;
+    if (dequeueCommandLine(commandLine, sourceLine))
+    {
+        ++commandsExecuted;
+        processGCode(commandLine, sourceLine);
+    }
+}
+// ============================================================
+// Чтение строки из Serial
+// ============================================================
+static void readSerialConsole()
+{
+while (Serial.available() > 0)
+{
+const char c = static_cast<char>(Serial.read());
+
+if (c == '\r')
+continue;
+
+if (c == '\n')
+{
+if (discardingLine)
+{
+// Конец слишком длинной строки: только теперь снова
+// разрешаем приём новой команды.
+discardingLine = false;
+lineLength = 0;
+continue;
+}
+
+lineBuffer[lineLength] = '\0';
+if (lineLength > 0)
+{
+    ++serialLineNumber;
+    if (!enqueueCommandLine(lineBuffer, serialLineNumber))
+    {
+        ++commandsRejected;
+        Serial.print("!! ERROR LINE=");
+        Serial.print(serialLineNumber);
+        Serial.println(" REASON=QUEUE_FULL COMMAND_DISCARDED");
+    }
+}
+lineLength = 0;
+continue;
+}
+
+// Пока не встретили '\n', игнорируем каждый символ
+// переполненной строки. Её хвост никогда не исполнится.
+if (discardingLine)
+continue;
+
+if (lineLength < LINE_BUFFER_SIZE - 1)
+{
+lineBuffer[lineLength++] = c;
+}
+else
+{
+lineLength = 0;
+discardingLine = true;
+printError("G-code line is too long; discarding until newline");
+}
+}
+}
+// ============================================================
+// SETUP
+// ============================================================
+void setup()
+{
+Serial.begin(SERIAL_BAUD);
+delay(1000);
+Serial.println();
+Serial.println("======================================");
+Serial.println(" KB CNC v2.5");
+Serial.println(" G-CODE CONSOLE");
+Serial.println("======================================");
+// Настраиваем управление драйверами.
+pinMode(Pins::ENABLE, OUTPUT);
+setDrivers(false);
+// Инициализируем аппаратный исполнитель.
+if (!timerExecutor.initialize())
+{
+Serial.println("FATAL: Timer initialization failed");
+return;
+}
+Serial.println("Timer Executor initialized");
+Serial.println();
+Serial.println("Supported commands:");
+Serial.println("G0 / G1 / G2 / G3");
+Serial.println("G20 / G21");
+Serial.println("G90 / G91");
+Serial.println("G92");
+Serial.println("M17 / M18");
+Serial.println("M114 / M115");
+Serial.println();
+Serial.println("Send G-code command.");
+Serial.println("Example: G1 X0.1 Y0.1 Z0.1 F5");
+Serial.println("Arc: G3 X10 Y0 I5 J0 F30");
+Serial.println();
+}
+// ============================================================
+// LOOP
+// ============================================================
+void loop()
+{
+readSerialConsole();
+updateMotion();
+processNextQueuedCommand();
+}
+
+
+========== FILE: src\motion\esp32_motion_executor.cpp ==========
+#include "motion/esp32_motion_executor.h"
+
+#include <Arduino.h>
+
+#include "config/pins.h"
+#include "config/machine_config.h"
+
+namespace KB::Motion
+{
+    bool Esp32MotionExecutor::initialize()
+    {
+        for (uint8_t axis = 0; axis < 3; ++axis)
+        {
+            pinMode(KB::Config::Pins::STEP[axis], OUTPUT);
+            pinMode(KB::Config::Pins::DIR[axis], OUTPUT);
+
+            digitalWrite(KB::Config::Pins::STEP[axis], LOW);
+            digitalWrite(KB::Config::Pins::DIR[axis], LOW);
+        }
+
+        return true;
+    }
+
+    void Esp32MotionExecutor::setDirections(
+        const bool directions[3]
+    )
+    {
+        for (uint8_t axis = 0; axis < 3; ++axis)
+        {
+            bool level = directions[axis];
+
+            if (KB::Config::Pins::DIR_INVERT[axis])
+            {
+                level = !level;
+            }
+
+            digitalWrite(
+                KB::Config::Pins::DIR[axis],
+                level ? HIGH : LOW
+            );
+        }
+
+        delayMicroseconds(
+            KB::Config::Machine::DIR_SETUP_US
+        );
+    }
+
+    void Esp32MotionExecutor::step(uint8_t axisMask)
+    {
+        // Одновременно поднимаем STEP только тех осей,
+        // которые должны сделать шаг в текущем событии.
+        for (uint8_t axis = 0; axis < 3; ++axis)
+        {
+            if (axisMask & (1U << axis))
+            {
+                digitalWrite(
+                    KB::Config::Pins::STEP[axis],
+                    HIGH
+                );
+            }
+        }
+
+        delayMicroseconds(
+            KB::Config::Machine::STEP_PULSE_US
+        );
+
+        // Завершаем импульс.
+        for (uint8_t axis = 0; axis < 3; ++axis)
+        {
+            if (axisMask & (1U << axis))
+            {
+                digitalWrite(
+                    KB::Config::Pins::STEP[axis],
+                    LOW
+                );
+            }
+        }
+    }
+
+    void Esp32MotionExecutor::waitMicroseconds(
+        uint32_t duration
+    )
+    {
+        if (duration > 0)
+        {
+            delayMicroseconds(duration);
+        }
+    }
+
+    void Esp32MotionExecutor::stop()
+    {
+        // При остановке гарантированно опускаем STEP.
+        for (uint8_t axis = 0; axis < 3; ++axis)
+        {
+            digitalWrite(
+                KB::Config::Pins::STEP[axis],
+                LOW
+            );
+        }
+    }
+}
+
+
+========== FILE: src\motion\esp32_timer_motion_executor.cpp ==========
+#include "motion/esp32_timer_motion_executor.h"
+#include <Arduino.h>
+#include <driver/timer.h>
+#include <esp_intr_alloc.h>
+#include <soc/gpio_struct.h>
+#include "config/pins.h"
+#include "config/machine_config.h"
+namespace
+{
+constexpr timer_group_t TIMER_GROUP = TIMER_GROUP_0;
+constexpr timer_idx_t TIMER_INDEX = TIMER_0;
+// Маски STEP строятся из единственной конфигурации Pins.
+// Так распиновка не дублируется отдельными числами в ISR.
+static_assert(KB::Config::Pins::STEP_X < 32,
+    "STEP_X must use GPIO bank 0");
+static_assert(KB::Config::Pins::STEP_Y < 32,
+    "STEP_Y must use GPIO bank 0");
+static_assert(KB::Config::Pins::STEP_Z < 32,
+    "STEP_Z must use GPIO bank 0");
+
+constexpr uint32_t GPIO_STEP_X =
+    (1UL << KB::Config::Pins::STEP_X);
+constexpr uint32_t GPIO_STEP_Y =
+    (1UL << KB::Config::Pins::STEP_Y);
+constexpr uint32_t GPIO_STEP_Z =
+    (1UL << KB::Config::Pins::STEP_Z);
+constexpr uint32_t GPIO_STEP_ALL =
+    GPIO_STEP_X | GPIO_STEP_Y | GPIO_STEP_Z;
+inline uint32_t IRAM_ATTR axisMaskToGpio(uint8_t mask)
+{
+uint32_t result = 0;
+if (mask & 0x01) result |= GPIO_STEP_X;
+if (mask & 0x02) result |= GPIO_STEP_Y;
+if (mask & 0x04) result |= GPIO_STEP_Z;
+return result;
+}
+}
+// ============================================================
+// INITIALIZE
+// ============================================================
+bool KB::Motion::Esp32TimerMotionExecutor::initialize()
+{
+if (_initialized)
+return true;
+for (uint8_t axis = 0; axis < 3; ++axis)
+{
+pinMode(KB::Config::Pins::STEP[axis], OUTPUT);
+pinMode(KB::Config::Pins::DIR[axis], OUTPUT);
+digitalWrite(KB::Config::Pins::STEP[axis], LOW);
+digitalWrite(KB::Config::Pins::DIR[axis], LOW);
+}
+timer_config_t config{};
+config.alarm_en = TIMER_ALARM_DIS;
+config.counter_en = TIMER_PAUSE;
+config.intr_type = TIMER_INTR_LEVEL;
+config.counter_dir = TIMER_COUNT_UP;
+config.auto_reload = TIMER_AUTORELOAD_DIS;
+config.divider = 80;
+esp_err_t result = timer_init(
+TIMER_GROUP,
+TIMER_INDEX,
+&config
+);
+if (result != ESP_OK)
+{
+_error = TimerExecutorError::TimerInitializationFailed;
+_state = TimerExecutorState::Fault;
+return false;
+}
+result = timer_set_counter_value(
+TIMER_GROUP,
+TIMER_INDEX,
+0
+);
+if (result != ESP_OK)
+{
+_error = TimerExecutorError::TimerInitializationFailed;
+_state = TimerExecutorState::Fault;
+return false;
+}
+result = timer_isr_callback_add(
+TIMER_GROUP,
+TIMER_INDEX,
+timerCallback,
+this,
+ESP_INTR_FLAG_IRAM
+);
+if (result != ESP_OK)
+{
+_error = TimerExecutorError::InterruptRegistrationFailed;
+_state = TimerExecutorState::Fault;
+return false;
+}
+_head.store(0, std::memory_order_relaxed);
+_tail.store(0, std::memory_order_relaxed);
+_inputFinished = false;
+_pulseActive = false;
+_activeAxisMask = 0;
+_nextStepDeadlineUs = 0;
+_error = TimerExecutorError::None;
+_state = TimerExecutorState::Idle;
+_initialized = true;
+return true;
+}
+// ============================================================
+// ENQUEUE
+// ============================================================
+bool KB::Motion::Esp32TimerMotionExecutor::enqueue(
+    const MotionEvent& event)
+{
+    if (!_initialized)
+        return false;
+
+    portENTER_CRITICAL(&_mux);
+
+    const bool allowed =
+        (_state == TimerExecutorState::Idle ||
+         _state == TimerExecutorState::Running) &&
+        !_inputFinished;
+
+    portEXIT_CRITICAL(&_mux);
+
+    if (!allowed)
+        return false;
+
+    if (!event.valid ||
+        event.axisMask == 0 ||
+        (event.axisMask & ~0x07U) != 0 ||
+        event.intervalUs <= STEP_PULSE_WIDTH_US)
+    {
+        portENTER_CRITICAL(&_mux);
+        _error = TimerExecutorError::InvalidEvent;
+        portEXIT_CRITICAL(&_mux);
+        return false;
+    }
+
+    const uint32_t head =
+        _head.load(std::memory_order_relaxed);
+
+    const uint32_t tail =
+        _tail.load(std::memory_order_acquire);
+
+    if ((head - tail) >= QUEUE_SIZE)
+    {
+        portENTER_CRITICAL(&_mux);
+        _error = TimerExecutorError::QueueFull;
+        portEXIT_CRITICAL(&_mux);
+        return false;
+    }
+
+    QueueEvent& destination = _queue[head & QUEUE_MASK];
+
+    destination.axisMask = event.axisMask;
+    destination.intervalUs = event.intervalUs;
+
+    _head.store(
+        head + 1,
+        std::memory_order_release
+    );
+
+    return true;
+}
+// ============================================================
+// FINISH INPUT
+// ============================================================
+void KB::Motion::Esp32TimerMotionExecutor::finishInput()
+{
+    portENTER_CRITICAL(&_mux);
+
+    if (_state == TimerExecutorState::Idle ||
+        _state == TimerExecutorState::Running)
+    {
+        _inputFinished = true;
+    }
+
+    portEXIT_CRITICAL(&_mux);
+}
+// ============================================================
+// POP EVENT
+// ============================================================
+bool IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::popEvent(QueueEvent& event)
+{
+const uint32_t tail =
+_tail.load(std::memory_order_relaxed);
+const uint32_t head =
+_head.load(std::memory_order_acquire);
+if (tail == head)
+return false;
+event = _queue[tail & QUEUE_MASK];
+_tail.store(
+tail + 1,
+std::memory_order_release
+);
+return true;
+}
+// ============================================================
+// START
+// ============================================================
+bool KB::Motion::Esp32TimerMotionExecutor::start(
+    const bool directions[3])
+{
+    if (!_initialized || directions == nullptr)
+        return false;
+
+    for (uint8_t axis = 0; axis < 3; ++axis)
+    {
+        bool direction = directions[axis];
+
+        if (KB::Config::Pins::DIR_INVERT[axis])
+            direction = !direction;
+
+        digitalWrite(
+            KB::Config::Pins::DIR[axis],
+            direction ? HIGH : LOW
+        );
+    }
+
+    delayMicroseconds(
+        KB::Config::Machine::DIR_SETUP_US
+    );
+
+    portENTER_CRITICAL(&_mux);
+
+    if (_state != TimerExecutorState::Idle)
+    {
+        _error = TimerExecutorError::InvalidState;
+        portEXIT_CRITICAL(&_mux);
+        return false;
+    }
+
+    QueueEvent firstEvent{};
+
+    if (!popEvent(firstEvent))
+    {
+        _error = TimerExecutorError::InvalidEvent;
+        portEXIT_CRITICAL(&_mux);
+        return false;
+    }
+
+    GPIO.out_w1tc = GPIO_STEP_ALL;
+
+    _activeAxisMask = firstEvent.axisMask;
+    _pulseActive = false;
+    _nextStepDeadlineUs = firstEvent.intervalUs;
+
+    _error = TimerExecutorError::None;
+
+    timer_pause(TIMER_GROUP, TIMER_INDEX);
+
+    esp_err_t result = timer_set_counter_value(
+        TIMER_GROUP,
+        TIMER_INDEX,
+        0
+    );
+
+    if (result == ESP_OK)
+    {
+        result = timer_set_alarm_value(
+            TIMER_GROUP,
+            TIMER_INDEX,
+            _nextStepDeadlineUs
+        );
+    }
+
+    if (result == ESP_OK)
+    {
+        result = timer_set_alarm(
+            TIMER_GROUP,
+            TIMER_INDEX,
+            TIMER_ALARM_EN
+        );
+    }
+
+    if (result == ESP_OK)
+    {
+        _state = TimerExecutorState::Running;
+
+        result = timer_start(
+            TIMER_GROUP,
+            TIMER_INDEX
+        );
+    }
+
+    if (result != ESP_OK)
+    {
+        GPIO.out_w1tc = GPIO_STEP_ALL;
+
+        _pulseActive = false;
+        _activeAxisMask = 0;
+
+        _state = TimerExecutorState::Fault;
+        _error = TimerExecutorError::TimerStartFailed;
+
+        timer_pause(TIMER_GROUP, TIMER_INDEX);
+
+        portEXIT_CRITICAL(&_mux);
+        return false;
+    }
+
+    portEXIT_CRITICAL(&_mux);
+
+    return true;
+}
+// ============================================================
+// GPIO CONTROL
+// ============================================================
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::setStepPins(uint8_t mask)
+{
+GPIO.out_w1ts = axisMaskToGpio(mask);
+}
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::clearStepPins(uint8_t mask)
+{
+GPIO.out_w1tc = axisMaskToGpio(mask);
+}
+// ============================================================
+// TIMER STOP FROM ISR
+// ============================================================
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::stopTimerFromISR()
+{
+timer_group_set_counter_enable_in_isr(
+TIMER_GROUP,
+TIMER_INDEX,
+TIMER_PAUSE
+);
+}
+// ============================================================
+// RELATIVE ALARM
+// ============================================================
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::scheduleAlarmFromISR(
+uint32_t delayUs)
+{
+if (delayUs == 0)
+delayUs = 1;
+const uint64_t now =
+timer_group_get_counter_value_in_isr(
+TIMER_GROUP,
+TIMER_INDEX
+);
+timer_group_set_alarm_value_in_isr(
+TIMER_GROUP,
+TIMER_INDEX,
+now + delayUs
+);
+timer_group_enable_alarm_in_isr(
+TIMER_GROUP,
+TIMER_INDEX
+);
+}
+// ============================================================
+// ABSOLUTE ALARM
+// ============================================================
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::scheduleAlarmAtISR(
+uint64_t deadlineUs)
+{
+const uint64_t now =
+timer_group_get_counter_value_in_isr(
+TIMER_GROUP,
+TIMER_INDEX
+);
+if (deadlineUs <= now)
+{
+setFaultFromISR(
+TimerExecutorError::TimingOverrun
+);
+return;
+}
+timer_group_set_alarm_value_in_isr(
+TIMER_GROUP,
+TIMER_INDEX,
+deadlineUs
+);
+timer_group_enable_alarm_in_isr(
+TIMER_GROUP,
+TIMER_INDEX
+);
+}
+// ============================================================
+// FAULT
+// ============================================================
+void IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::setFaultFromISR(
+TimerExecutorError error)
+{
+GPIO.out_w1tc = GPIO_STEP_ALL;
+_pulseActive = false;
+_activeAxisMask = 0;
+_error = error;
+_state = TimerExecutorState::Fault;
+stopTimerFromISR();
+}
+// ============================================================
+// CALLBACK
+// ============================================================
+bool IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::timerCallback(
+void* argument)
+{
+auto* executor =
+static_cast<Esp32TimerMotionExecutor*>(argument);
+if (executor == nullptr)
+return false;
+return executor->handleTimerInterrupt();
+}
+// ============================================================
+// TIMER INTERRUPT
+// ============================================================
+bool IRAM_ATTR
+KB::Motion::Esp32TimerMotionExecutor::handleTimerInterrupt()
+{
+portENTER_CRITICAL_ISR(&_mux);
+if (_state != TimerExecutorState::Running)
+{
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+// --------------------------------------------------------
+// ФАЗА 1: завершение STEP-импульса.
+// --------------------------------------------------------
+if (_pulseActive)
+{
+clearStepPins(_activeAxisMask);
+_pulseActive = false;
+_activeAxisMask = 0;
+QueueEvent nextEvent{};
+if (!popEvent(nextEvent))
+{
+if (_inputFinished)
+{
+_state = TimerExecutorState::Completed;
+stopTimerFromISR();
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+setFaultFromISR(
+TimerExecutorError::BufferUnderrun
+);
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+_nextStepDeadlineUs += nextEvent.intervalUs;
+_activeAxisMask = nextEvent.axisMask;
+scheduleAlarmAtISR(_nextStepDeadlineUs);
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+// --------------------------------------------------------
+// ФАЗА 2: формирование STEP-импульса.
+// --------------------------------------------------------
+if (_activeAxisMask == 0)
+{
+setFaultFromISR(
+TimerExecutorError::InvalidEvent
+);
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+setStepPins(_activeAxisMask);
+_pulseActive = true;
+scheduleAlarmFromISR(
+STEP_PULSE_WIDTH_US
+);
+portEXIT_CRITICAL_ISR(&_mux);
+return false;
+}
+// ============================================================
+// ABORT
+// ============================================================
+void KB::Motion::Esp32TimerMotionExecutor::abort()
+{
+if (!_initialized)
+return;
+// Сначала запрещаем ISR продолжать движение.
+portENTER_CRITICAL(&_mux);
+if (_state == TimerExecutorState::Running)
+{
+_state = TimerExecutorState::Aborted;
+_pulseActive = false;
+_activeAxisMask = 0;
+GPIO.out_w1tc = GPIO_STEP_ALL;
+}
+portEXIT_CRITICAL(&_mux);
+// После изменения состояния ISR уже не сможет
+// повторно поднять STEP.
+timer_pause(TIMER_GROUP, TIMER_INDEX);
+}
+// ============================================================
+// RESET
+// ============================================================
+bool KB::Motion::Esp32TimerMotionExecutor::reset()
+{
+if (!_initialized)
+return false;
+portENTER_CRITICAL(&_mux);
+// Нельзя сбрасывать очередь во время движения.
+if (_state == TimerExecutorState::Running)
+{
+_error = TimerExecutorError::InvalidState;
+portEXIT_CRITICAL(&_mux);
+return false;
+}
+GPIO.out_w1tc = GPIO_STEP_ALL;
+_pulseActive = false;
+_activeAxisMask = 0;
+_nextStepDeadlineUs = 0;
+_head.store(0, std::memory_order_relaxed);
+_tail.store(0, std::memory_order_relaxed);
+_inputFinished = false;
+_error = TimerExecutorError::None;
+_state = TimerExecutorState::Idle;
+portEXIT_CRITICAL(&_mux);
+timer_pause(TIMER_GROUP, TIMER_INDEX);
+timer_set_counter_value(
+TIMER_GROUP,
+TIMER_INDEX,
+0
+);
+timer_set_alarm(
+TIMER_GROUP,
+TIMER_INDEX,
+TIMER_ALARM_DIS
+);
+return true;
+}
+// ============================================================
+// GETTERS
+// ============================================================
+KB::Motion::TimerExecutorState
+KB::Motion::Esp32TimerMotionExecutor::state() const
+{
+portENTER_CRITICAL(&_mux);
+const TimerExecutorState result = _state;
+portEXIT_CRITICAL(&_mux);
+return result;
+}
+KB::Motion::TimerExecutorError
+KB::Motion::Esp32TimerMotionExecutor::lastError() const
+{
+portENTER_CRITICAL(&_mux);
+const TimerExecutorError result = _error;
+portEXIT_CRITICAL(&_mux);
+return result;
+}
+uint32_t
+KB::Motion::Esp32TimerMotionExecutor::queuedEvents() const
+{
+const uint32_t head =
+_head.load(std::memory_order_acquire);
+const uint32_t tail =
+_tail.load(std::memory_order_acquire);
+return head - tail;
+}
+
+
+========== FILE: src\motion\motion_engine.cpp ==========
+#include "motion/motion_engine.h"
+
+#include <math.h>
+#include <limits>
+
+namespace KB::Motion
+{
+    namespace
+    {
+        constexpr double MICROSECONDS_PER_SECOND = 1000000.0;
+
+        bool isFinitePosition(const Position& position)
+        {
+            return std::isfinite(position.x) &&
+                   std::isfinite(position.y) &&
+                   std::isfinite(position.z);
+        }
+    }
+
+    bool MotionEngine::prepare(
+        const Position& current,
+        const MotionCommand& command
+    )
+    {
+        // Полностью сбрасываем предыдущее движение.
+        _plan = MotionPlan{};
+        _profile = MotionProfile{};
+
+        _previousTimestampUs = 0;
+
+        _lastError = MotionEngineError::None;
+        _state = MotionEngineState::Idle;
+
+        if (!isFinitePosition(current) ||
+            !isFinitePosition(command.target))
+        {
+            return fail(MotionEngineError::InvalidCommand);
+        }
+
+        // Этап 1. Подготовка геометрии движения.
+        if (!_planner.prepare(current, command, _plan))
+        {
+            return fail(MotionEngineError::PlannerFailed);
+        }
+
+        // Этап 2. Подготовка профиля скорости.
+        //
+        // Planner хранит скорость в мм/с.
+        // MotionProfile также работает в мм/с.
+        //
+        // Начальная и конечная скорости пока равны нулю.
+        // Это обеспечивает полный разгон и остановку
+        // в пределах каждого отдельного перемещения.
+        if (!_profile.prepare(
+                _plan.distanceMm,
+                _plan.feedRateMmPerSecond,
+                _plan.acceleration,
+                0.0,
+                0.0))
+        {
+            return fail(MotionEngineError::ProfileFailed);
+        }
+
+        _state = MotionEngineState::Ready;
+
+        return true;
+    }
+    bool MotionEngine::getDirections(bool directions[3]) const
+{
+    if (directions == nullptr)
+        return false;
+
+    // Направления доступны только после успешной подготовки.
+    if (_state != MotionEngineState::Ready)
+        return false;
+
+    for (uint8_t axis = 0; axis < 3; ++axis)
+    {
+        directions[axis] = _plan.directionPositive[axis];
+    }
+
+    return true;
+}
+    bool MotionEngine::nextEvent(MotionEvent& event)
+    {
+        // По умолчанию возвращаем пустое событие.
+        event = MotionEvent{};
+
+        if (_state != MotionEngineState::Ready &&
+            _state != MotionEngineState::Running)
+        {
+            return false;
+        }
+
+        // Получаем очередную комбинацию шагов X/Y/Z.
+        uint8_t axisMask = 0;
+
+        if (!_planner.nextStepMask(_plan, axisMask))
+        {
+            if (_plan.completedSteps >= _plan.totalSteps)
+            {
+                _state = MotionEngineState::Completed;
+                return false;
+            }
+
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        if (axisMask == 0)
+        {
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        // Номер текущего события начинается с единицы.
+        const uint32_t stepIndex = _plan.completedSteps;
+
+        // Пройденное расстояние вдоль траектории.
+        //
+        // Например, при 1000 событиях:
+        // событие 1    = 0.1% пути;
+        // событие 500  = 50% пути;
+        // событие 1000 = 100% пути.
+        const double progress =
+            static_cast<double>(stepIndex) /
+            static_cast<double>(_plan.totalSteps);
+
+        const double distance =
+            progress * static_cast<double>(_plan.distanceMm);
+
+        if (!std::isfinite(distance))
+        {
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        // Вычисляем абсолютное время события
+        // относительно начала движения.
+        const double timeSeconds =
+            _profile.timeAtDistance(distance);
+
+        if (!std::isfinite(timeSeconds) ||
+            timeSeconds < 0.0)
+        {
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        const double timeMicroseconds =
+            timeSeconds * MICROSECONDS_PER_SECOND;
+
+        if (!std::isfinite(timeMicroseconds) ||
+            timeMicroseconds >
+                static_cast<double>(
+                    UINT64_MAX))
+        {
+            return fail(MotionEngineError::TimingOverflow);
+        }
+
+        // Округляем абсолютную отметку времени.
+        //
+        // Это лучше, чем независимо округлять каждый
+        // интервал: так не накапливается систематическая
+        // ошибкаругления на длинных перемещениях.
+        const uint64_t timestampUs =
+            static_cast<uint64_t>(
+                std::llround(timeMicroseconds));
+
+        if (timestampUs < _previousTimestampUs)
+        {
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        const uint64_t interval =
+            timestampUs - _previousTimestampUs;
+
+        if (interval == 0 ||
+            interval >
+                UINT32_MAX)
+        {
+            return fail(MotionEngineError::TimingOverflow);
+        }
+
+        // Текущая скорость вдоль траектории.
+        const double velocity =
+            _profile.velocityAtDistance(distance);
+
+        if (!std::isfinite(velocity) || velocity < 0.0)
+        {
+            return fail(MotionEngineError::InvalidEvent);
+        }
+
+        // Формируем готовое событие.
+        event.axisMask = axisMask;
+        event.intervalUs = static_cast<uint32_t>(interval);
+        event.stepIndex = stepIndex;
+        event.timestampUs = timestampUs;
+        event.distanceMm = distance;
+        event.velocityMmPerSecond = velocity;
+        event.valid = true;
+
+        _previousTimestampUs = timestampUs;
+
+        // Состояние Completed выставляется сразу после выдачи
+        // последнего события. Само событие обязательно будет
+        // передано исполнителю; Completed означает, что генератор
+        // больше не имеет событий для формирования.
+        if (_plan.completedSteps >= _plan.totalSteps)
+        {
+            _state = MotionEngineState::Completed;
+        }
+        else
+        {
+            _state = MotionEngineState::Running;
+        }
+
+        return true;
+    }
+
+    void MotionEngine::abort()
+    {
+        if (_state == MotionEngineState::Ready ||
+            _state == MotionEngineState::Running)
+        {
+            _state = MotionEngineState::Aborted;
+        }
+    }
+
+    bool MotionEngine::fail(MotionEngineError error)
+    {
+        _lastError = error;
+        _state = MotionEngineState::Fault;
+
+        return false;
+    }
+
+    MotionEngineState MotionEngine::state() const
+    {
+        return _state;
+    }
+
+    MotionEngineError MotionEngine::lastError() const
+    {
+        return _lastError;
+    }
+
+    uint32_t MotionEngine::totalSteps() const
+    {
+        return _plan.totalSteps;
+    }
+
+    uint32_t MotionEngine::completedSteps() const
+    {
+        return _plan.completedSteps;
+    }
+
+    double MotionEngine::totalTimeSeconds() const
+    {
+        return _profile.totalTime();
+    }
+
+    double MotionEngine::totalDistanceMm() const
+    {
+        return _profile.totalDistance();
+    }
+}
+
+
+========== FILE: src\motion\motion_planner.cpp ==========
+#include "motion/motion_planner.h"
+#include <math.h>
+#include <stdint.h>
+#include <limits>
+#include "config/machine_config.h"
+namespace Machine = KB::Config::Machine;
+namespace KB::Motion
+{
+    namespace
+    {
+        // Проверяет, что координата является конечным числом.
+        // Защищает планировщик от NaN и бесконечности.
+        bool isFinite(float value)
+        {
+            return std::isfinite(value);
+        }
+        // Переводит линейное перемещение в количество шагов.
+        // Результат округляется до ближайшего целого.
+        bool convertDistanceToSteps(
+            float distanceMm,
+            float stepsPerMm,
+            uint32_t &result)
+        {
+            if (!isFinite(distanceMm) ||
+                !isFinite(stepsPerMm) ||
+                stepsPerMm <= 0.0f)
+            {
+                return false;
+            }
+            const double steps =
+                std::abs(static_cast<double>(distanceMm)) *
+                static_cast<double>(stepsPerMm);
+            if (!std::isfinite(steps) ||
+                steps > static_cast<double>(
+                            UINT32_MAX) -
+                            0.5)
+            {
+                return false;
+            }
+            result = static_cast<uint32_t>(std::llround(steps));
+            return true;
+        }
+    }
+    // ============================================================
+    // Подготовка плана движения
+    // ============================================================
+    bool MotionPlanner::prepare(
+        const Position &current,
+        const MotionCommand &command,
+        MotionPlan &plan) const
+    {
+        // Сбрасываем предыдущий план.
+        plan = MotionPlan{};
+        // --------------------------------------------------------
+        // 1. Проверка входных координат
+        // --------------------------------------------------------
+        if (!isFinite(current.x) ||
+            !isFinite(current.y) ||
+            !isFinite(current.z) ||
+            !isFinite(command.target.x) ||
+            !isFinite(command.target.y) ||
+            !isFinite(command.target.z))
+        {
+            return false;
+        }
+        // --------------------------------------------------------
+        // 2. Проверка параметров станка
+        // --------------------------------------------------------
+        for (uint8_t axis = 0;
+             axis < KB::Config::Machine::AXIS_COUNT;
+             ++axis)
+        {
+            if (!isFinite(KB::Config::Machine::STEPS_PER_MM_AXIS[axis]) ||
+                KB::Config::Machine::STEPS_PER_MM_AXIS[axis] <= 0.0f)
+            {
+                return false;
+            }
+        }
+        // --------------------------------------------------------
+        // 3. Вычисление перемещения по каждой оси
+        // --------------------------------------------------------
+        const float start[3] =
+            {
+                current.x,
+                current.y,
+                current.z};
+        const float target[3] =
+            {
+                command.target.x,
+                command.target.y,
+                command.target.z};
+        float delta[3] = {0.0f, 0.0f, 0.0f};
+        for (uint8_t axis = 0;
+             axis < KB::Config::Machine::AXIS_COUNT;
+             ++axis)
+        {
+            delta[axis] = target[axis] - start[axis];
+            if (!isFinite(delta[axis]))
+                return false;
+            // Направление движения.
+            plan.directionPositive[axis] =
+                delta[axis] >= 0.0f;
+            // ВАЖНО:
+            // Для каждой оси используется собственный коэффициент.
+            if (!convertDistanceToSteps(
+                    delta[axis],
+                    KB::Config::Machine::STEPS_PER_MM_AXIS[axis],
+                    plan.axisSteps[axis]))
+            {
+                return false;
+            }
+        }
+        // --------------------------------------------------------
+        // 4. Определение общего количества шагов
+        // --------------------------------------------------------
+        plan.totalSteps = 0;
+        for (uint8_t axis = 0;
+             axis < KB::Config::Machine::AXIS_COUNT;
+             ++axis)
+        {
+            if (plan.axisSteps[axis] > plan.totalSteps)
+            {
+                plan.totalSteps = plan.axisSteps[axis];
+            }
+        }
+        // Нулевое перемещение.
+        if (plan.totalSteps == 0)
+        {
+            return false;
+        }
+        // --------------------------------------------------------
+        // 5. Вычисление геометрической длины перемещения
+        // --------------------------------------------------------
+        const double dx = static_cast<double>(delta[0]);
+        const double dy = static_cast<double>(delta[1]);
+        const double dz = static_cast<double>(delta[2]);
+        const double distance =
+            std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(distance) ||
+            distance <= 0.0 ||
+            distance > FLT_MAX)
+        {
+            return false;
+        }
+        plan.distanceMm = static_cast<float>(distance);
+        // --------------------------------------------------------
+        // 6. Проверка и определение скорости
+        // --------------------------------------------------------
+        float feedRate = command.feedRate;
+        // Для быстрого перемещения используется ограничение станка.
+        if (command.rapid)
+        {
+            feedRate = KB::Config::Machine::MAX_FEED;
+        }
+        if (!isFinite(feedRate) ||
+            feedRate <= 0.0f ||
+            feedRate > KB::Config::Machine::MAX_FEED)
+        {
+            return false;
+        }
+        // Перевод мм/мин в мм/с.
+        plan.feedRateMmPerSecond = feedRate / 60.0f;
+        if (!isFinite(plan.feedRateMmPerSecond) ||
+            plan.feedRateMmPerSecond <= 0.0f)
+        {
+            return false;
+        }
+        // --------------------------------------------------------
+        // 7. Установка ускорения
+        // --------------------------------------------------------
+        if (!isFinite(KB::Config::Machine::ACCELERATION) ||
+            KB::Config::Machine::ACCELERATION <= 0.0f)
+        {
+            return false;
+        }
+        plan.acceleration = KB::Config::Machine::ACCELERATION;
+        // --------------------------------------------------------
+        // 8. Инициализация DDA-аккумуляторов
+        // --------------------------------------------------------
+        for (uint8_t axis = 0;
+             axis < KB::Config::Machine::AXIS_COUNT;
+             ++axis)
+        {
+            plan.ddaAccumulator[axis] = 0;
+        }
+        plan.completedSteps = 0;
+        plan.valid = true;
+        return true;
+    }
+    // ============================================================
+    // Генерация следующей маски STEP
+    // ============================================================
+    bool MotionPlanner::nextStepMask(
+        MotionPlan &plan,
+        uint8_t &axisMask) const
+    {
+        axisMask = 0;
+        // Проверяем корректность плана.
+        if (!plan.valid || plan.totalSteps == 0)
+            return false;
+        // Все шаги уже сформированы.
+        if (plan.completedSteps >= plan.totalSteps)
+            return false;
+        // --------------------------------------------------------
+        // DDA (Digital Differential Analyzer)
+        //
+        // Каждая ось получает собственный аккумулятор.
+        // На каждом основном шаге к нему добавляется количество
+        // шагов этой оси.
+        //
+        // Если аккумулятор достигает общего количества шагов,
+        // ось получает импульс STEP, а из аккумулятора вычитается
+        // общее количество шагов.
+        // --------------------------------------------------------
+        for (uint8_t axis = 0;
+             axis < KB::Config::Machine::AXIS_COUNT;
+             ++axis)
+        {
+            plan.ddaAccumulator[axis] +=
+                plan.axisSteps[axis];
+            if (plan.ddaAccumulator[axis] >= plan.totalSteps)
+            {
+                plan.ddaAccumulator[axis] -=
+                    plan.totalSteps;
+                axisMask |= static_cast<uint8_t>(1U << axis);
+            }
+        }
+        // Увеличиваем количество сформированных событий.
+        ++plan.completedSteps;
+        // Маска должна содержать хотя бы одну ось.
+        if (axisMask == 0)
+        {
+            plan.valid = false;
+            return false;
+        }
+        return true;
+    }
+}
+
+
+========== FILE: src\motion\motion_profile.cpp ==========
+#include "motion/motion_profile.h"
+#include <algorithm>
+#include <math.h>
+#include <limits>
+namespace KB::Motion
+{
+namespace
+{
+constexpr double DISTANCE_EPSILON = 1e-10;
+constexpr double VELOCITY_EPSILON = 1e-10;
+bool isFinitePositive(double value)
+{
+return std::isfinite(value) && value > 0.0;
+}
+bool isFiniteNonNegative(double value)
+{
+return std::isfinite(value) && value >= 0.0;
+}
+}
+bool MotionProfile::prepare(
+double distanceMm,
+double maxVelocity,
+double acceleration,
+double startVelocity,
+double endVelocity
+)
+{
+// При любой ошибке предыдущий профиль становится недействительным.
+*this = MotionProfile{};
+if (!isFinitePositive(distanceMm) ||
+!isFinitePositive(maxVelocity) ||
+!isFinitePositive(acceleration) ||
+!isFiniteNonNegative(startVelocity) ||
+!isFiniteNonNegative(endVelocity))
+{
+return false;
+}
+if (startVelocity > maxVelocity ||
+endVelocity > maxVelocity)
+{
+return false;
+}
+// Для существования физически допустимого профиля
+// расстояния должно хватать хотя бы на переход
+// между начальной и конечной скоростью.
+const double minimumTransitionDistance =
+std::abs(
+endVelocity * endVelocity -
+startVelocity * startVelocity
+) / (2.0 * acceleration);
+if (distanceMm + DISTANCE_EPSILON <
+minimumTransitionDistance)
+{
+return false;
+}
+const double startVelocitySquared =
+startVelocity * startVelocity;
+const double endVelocitySquared =
+endVelocity * endVelocity;
+const double maxVelocitySquared =
+maxVelocity * maxVelocity;
+// Расстояние разгона и торможения,
+// если достигнута максимальная скорость.
+const double fullAccelerationDistance =
+(maxVelocitySquared - startVelocitySquared) /
+(2.0 * acceleration);
+const double fullDecelerationDistance =
+(maxVelocitySquared - endVelocitySquared) /
+(2.0 * acceleration);
+const double fullTransitionDistance =
+fullAccelerationDistance +
+fullDecelerationDistance;
+double peakVelocitySquared = 0.0;
+if (fullTransitionDistance <= distanceMm)
+{
+// Трапецеидальный профиль.
+// Участок постоянной скорости существует.
+peakVelocitySquared = maxVelocitySquared;
+}
+else
+{
+// Треугольный профиль.
+// Разгон сразу переходит в торможение.
+peakVelocitySquared =
+acceleration * distanceMm +
+0.5 * (
+startVelocitySquared +
+endVelocitySquared
+);
+// Защита от невозможного перехода скоростей.
+if (peakVelocitySquared <
+std::max(
+startVelocitySquared,
+endVelocitySquared
+))
+{
+return false;
+}
+}
+const double peak =
+std::sqrt(peakVelocitySquared);
+if (!std::isfinite(peak) ||
+peak > maxVelocity + VELOCITY_EPSILON)
+{
+return false;
+}
+const double accelerationDistance =
+(peakVelocitySquared - startVelocitySquared) /
+(2.0 * acceleration);
+const double decelerationDistance =
+(peakVelocitySquared - endVelocitySquared) /
+(2.0 * acceleration);
+double cruiseDistance =
+distanceMm -
+accelerationDistance -
+decelerationDistance;
+// Убираем возможную небольшую погрешность вычислений.
+if (cruiseDistance < 0.0 &&
+cruiseDistance > -DISTANCE_EPSILON)
+{
+cruiseDistance = 0.0;
+}
+if (accelerationDistance < 0.0 ||
+decelerationDistance < 0.0 ||
+cruiseDistance < 0.0)
+{
+return false;
+}
+// Время разгона.
+const double accelerationTime =
+(peak - startVelocity) / acceleration;
+// Время движения с постоянной скоростью.
+double cruiseTime = 0.0;
+if (cruiseDistance > DISTANCE_EPSILON)
+{
+cruiseTime = cruiseDistance / peak;
+}
+// Время торможения.
+const double decelerationTime =
+(peak - endVelocity) / acceleration;
+const double totalTime =
+accelerationTime +
+cruiseTime +
+decelerationTime;
+if (!std::isfinite(totalTime) ||
+totalTime <= 0.0)
+{
+return false;
+}
+// Сохраняем рассчитанный профиль.
+_distance = distanceMm;
+_acceleration = acceleration;
+_startVelocity = startVelocity;
+_endVelocity = endVelocity;
+_maxVelocity = maxVelocity;
+_peakVelocity = peak;
+_accelerationDistance = accelerationDistance;
+_cruiseDistance = cruiseDistance;
+_decelerationDistance = decelerationDistance;
+_accelerationTime = accelerationTime;
+_cruiseTime = cruiseTime;
+_decelerationTime = decelerationTime;
+_totalTime = totalTime;
+_valid = true;
+return true;
+}
+bool MotionProfile::isValid() const
+{
+return _valid;
+}
+double MotionProfile::velocityAtDistance(
+double distanceMm
+) const
+{
+if (!_valid || !std::isfinite(distanceMm))
+{
+return std::numeric_limits<double>::quiet_NaN();
+}
+const double position =
+std::clamp(distanceMm, 0.0, _distance);
+if (position <= _accelerationDistance)
+{
+const double velocitySquared =
+_startVelocity * _startVelocity +
+2.0 * _acceleration * position;
+return std::sqrt(
+std::max(0.0, velocitySquared)
+);
+}
+const double decelerationStart =
+_accelerationDistance + _cruiseDistance;
+if (position <= decelerationStart)
+{
+return _peakVelocity;
+}
+const double remainingDistance =
+_distance - position;
+const double velocitySquared =
+_endVelocity * _endVelocity +
+2.0 * _acceleration * remainingDistance;
+return std::sqrt(
+std::max(0.0, velocitySquared)
+);
+}
+double MotionProfile::timeAtDistance(
+double distanceMm
+) const
+{
+if (!_valid || !std::isfinite(distanceMm))
+{
+return std::numeric_limits<double>::quiet_NaN();
+}
+const double position =
+std::clamp(distanceMm, 0.0, _distance);
+if (position <= _accelerationDistance)
+{
+const double velocity =
+std::sqrt(
+_startVelocity * _startVelocity +
+2.0 * _acceleration * position
+);
+return (velocity - _startVelocity) /
+_acceleration;
+}
+const double decelerationStart =
+_accelerationDistance + _cruiseDistance;
+if (position <= decelerationStart)
+{
+return _accelerationTime +
+(position - _accelerationDistance) /
+_peakVelocity;
+}
+const double remainingDistance =
+_distance - position;
+const double velocity =
+std::sqrt(
+_endVelocity * _endVelocity +
+2.0 * _acceleration * remainingDistance
+);
+const double remainingTime =
+(velocity - _endVelocity) /
+_acceleration;
+return _totalTime - remainingTime;
+}
+double MotionProfile::totalDistance() const
+{
+return _valid ? _distance : 0.0;
+}
+double MotionProfile::peakVelocity() const
+{
+return _valid ? _peakVelocity : 0.0;
+}
+double MotionProfile::accelerationDistance() const
+{
+return _valid ? _accelerationDistance : 0.0;
+}
+double MotionProfile::cruiseDistance() const
+{
+return _valid ? _cruiseDistance : 0.0;
+}
+double MotionProfile::decelerationDistance() const
+{
+return _valid ? _decelerationDistance : 0.0;
+}
+double MotionProfile::totalTime() const
+{
+return _valid ? _totalTime : 0.0;
+}
+}
+
+
+========== FILE: src\motion\arc_interpolator.cpp ==========
+#include "motion/arc_interpolator.h"
+#include <algorithm>
+#include <math.h>
+#include <limits>
+
+namespace KB::Motion
+{
+    namespace
+    {
+        constexpr double PI = 3.14159265358979323846;
+        constexpr double TWO_PI = 2.0 * PI;
+        bool finitePosition(const Position& p)
+        {
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+        }
+        double positiveAngle(double a)
+        {
+            a = std::fmod(a, TWO_PI);
+            return a < 0.0 ? a + TWO_PI : a;
+        }
+    }
+
+    bool ArcInterpolator::prepare(const ArcDefinition& d)
+    {
+        _prepared = false;
+        _segments = 0;
+        _error = ArcError::InvalidInput;
+        if (!finitePosition(d.start) || !finitePosition(d.target) ||
+            !std::isfinite(d.offsetI) || !std::isfinite(d.offsetJ) ||
+            !std::isfinite(d.chordToleranceMm) || d.chordToleranceMm <= 0.0f ||
+            d.maxSegments == 0)
+            return false;
+
+        _cx = static_cast<double>(d.start.x) + d.offsetI;
+        _cy = static_cast<double>(d.start.y) + d.offsetJ;
+        const double sx = static_cast<double>(d.start.x) - _cx;
+        const double sy = static_cast<double>(d.start.y) - _cy;
+        const double ex = static_cast<double>(d.target.x) - _cx;
+        const double ey = static_cast<double>(d.target.y) - _cy;
+        _radius = std::hypot(sx, sy);
+        const double endRadius = std::hypot(ex, ey);
+        if (!std::isfinite(_radius) || _radius <= 1e-9 || endRadius <= 1e-9)
+        {
+            _error = ArcError::InvalidRadius;
+            return false;
+        }
+        const double radiusTolerance = std::max(0.01, _radius * 0.001);
+        if (std::abs(_radius - endRadius) > radiusTolerance)
+        {
+            _error = ArcError::RadiusMismatch;
+            return false;
+        }
+
+        _startAngle = std::atan2(sy, sx);
+        const double endAngle = std::atan2(ey, ex);
+        const bool sameXY = std::hypot(
+            static_cast<double>(d.target.x) - d.start.x,
+            static_cast<double>(d.target.y) - d.start.y) <= 1e-7;
+        if (sameXY)
+            _sweep = d.direction == ArcDirection::Clockwise ? -TWO_PI : TWO_PI;
+        else if (d.direction == ArcDirection::Clockwise)
+        {
+            _sweep = -positiveAngle(_startAngle - endAngle);
+        }
+        else
+        {
+            _sweep = positiveAngle(endAngle - _startAngle);
+        }
+        if (std::abs(_sweep) <= 1e-10)
+        {
+            _error = ArcError::InvalidInput;
+            return false;
+        }
+
+        // Ограничиваем длину хорды. Число сегментов округляется вверх,
+        // поэтому фактическая хорда не превышает заданный допуск.
+        const double arcLength = _radius * std::abs(_sweep);
+        const double maxAngle = 2.0 * std::asin(std::min(
+            1.0, static_cast<double>(d.chordToleranceMm) / (2.0 * _radius)));
+        if (!std::isfinite(maxAngle) || maxAngle <= 0.0)
+        {
+            _error = ArcError::InvalidInput;
+            return false;
+        }
+        const double count = std::ceil(std::abs(_sweep) / maxAngle);
+        if (!std::isfinite(count) || count < 1.0 || count > d.maxSegments)
+        {
+            _error = ArcError::TooManySegments;
+            return false;
+        }
+        _segments = static_cast<uint16_t>(count);
+        _length = std::hypot(arcLength,
+            static_cast<double>(d.target.z) - d.start.z);
+        _definition = d;
+        _error = ArcError::None;
+        _prepared = true;
+        return true;
+    }
+
+    bool ArcInterpolator::point(uint16_t index, Position& result) const
+    {
+        if (!_prepared || index == 0 || index > _segments)
+            return false;
+        if (index == _segments)
+        {
+            // Последняя точка строго равна цели: исключаем накопление
+            // погрешности sin/cos на конечной координате.
+            result = _definition.target;
+            return true;
+        }
+        const double fraction = static_cast<double>(index) / _segments;
+        const double angle = _startAngle + _sweep * fraction;
+        result.x = static_cast<float>(_cx + _radius * std::cos(angle));
+        result.y = static_cast<float>(_cy + _radius * std::sin(angle));
+        result.z = static_cast<float>(static_cast<double>(_definition.start.z) +
+            (static_cast<double>(_definition.target.z) - _definition.start.z) * fraction);
+        return finitePosition(result);
+    }
+}
+
+
+========== FILE: src\gcode\gcode_parser.cpp ==========
+#include "gcode/gcode_parser.h"
+#include <cctype>
+#include <cstdlib>
+#include <math.h>
+#include <cerrno>
+#include <climits>
+#include <stdint.h>
+namespace KB::GCode
+{
+namespace
+{
+// ------------------------------------------------------------
+// Вспомогательные функции лексического анализа
+// ------------------------------------------------------------
+// Проверка пробельного символа.
+bool isSpace(char c)
+{
+return std::isspace(
+static_cast<unsigned char>(c)) != 0;
+}
+// Преобразование буквы в верхний регистр.
+char upper(char c)
+{
+return static_cast<char>(
+std::toupper(
+static_cast<unsigned char>(c)));
+}
+// Проверка границы G-code слова.
+// Допускаем следующий параметр без пробела:
+// G1X10Y20F100
+bool isWordBoundary(char c)
+{
+return c == '\0' ||
+isSpace(c) ||
+std::isalpha(
+static_cast<unsigned char>(c)) ||
+c == ';' ||
+c == '(' ||
+c == '*';
+}
+// Пропуск пробелов.
+void skipSpaces(const char*& p)
+{
+while (*p && isSpace(*p))
+++p;
+}
+// ------------------------------------------------------------
+// Проверка контрольной суммы
+// ------------------------------------------------------------
+bool validateChecksum(const char* line,
+const char*& end)
+{
+end = nullptr;
+const char* star = nullptr;
+for (const char* p = line; *p; ++p)
+{
+if (*p == '*')
+{
+star = p;
+break;
+}
+// Контрольная сумма должна находиться
+// до комментария.
+if (*p == ';')
+break;
+}
+// Контрольная сумма отсутствует.
+if (star == nullptr)
+return true;
+uint8_t checksum = 0;
+// XOR всех символов перед '*'.
+for (const char* p = line; p < star; ++p)
+{
+checksum ^= static_cast<uint8_t>(*p);
+}
+const char* p = star + 1;
+while (*p && isSpace(*p))
+++p;
+if (!std::isdigit(
+static_cast<unsigned char>(*p)))
+{
+return false;
+}
+errno = 0;
+char* numberEnd = nullptr;
+const long received = std::strtol(
+p,
+&numberEnd,
+10);
+if (numberEnd == p ||
+errno == ERANGE ||
+received < 0 ||
+received > 255)
+{
+return false;
+}
+while (*numberEnd && isSpace(*numberEnd))
+++numberEnd;
+// После контрольной суммы ничего быть не должно.
+if (*numberEnd != '\0')
+return false;
+if (checksum != static_cast<uint8_t>(received))
+return false;
+end = star;
+return true;
+}
+// ------------------------------------------------------------
+// Чтение числового значения
+// ------------------------------------------------------------
+bool readFloat(const char*& p, float& result)
+{
+errno = 0;
+char* end = nullptr;
+const float value = std::strtof(p, &end);
+if (end == p)
+return false;
+if (errno == ERANGE)
+return false;
+if (!std::isfinite(value))
+return false;
+if (!isWordBoundary(*end))
+return false;
+result = value;
+p = end;
+return true;
+}
+// ------------------------------------------------------------
+// Чтение целого номера G/M/N
+// ------------------------------------------------------------
+bool readInteger(const char*& p, int& result)
+{
+errno = 0;
+char* end = nullptr;
+const long value = std::strtol(
+p,
+&end,
+10);
+if (end == p)
+return false;
+if (errno == ERANGE ||
+value < INT_MIN ||
+value > INT_MAX)
+{
+return false;
+}
+if (!isWordBoundary(*end))
+return false;
+result = static_cast<int>(value);
+p = end;
+return true;
+}
+// ------------------------------------------------------------
+// Пропуск комментариев
+// ------------------------------------------------------------
+bool skipComment(const char*& p)
+{
+if (*p == ';')
+{
+// Комментарий до конца строки.
+while (*p)
+++p;
+return true;
+}
+if (*p == '(')
+{
+++p;
+while (*p && *p != ')')
+++p;
+if (*p != ')')
+return false;
+++p;
+return true;
+}
+return false;
+}
+}
+// ================================================================
+// GCodeParser
+// ================================================================
+bool GCodeParser::fail(GCodeError error)
+{
+_lastError = error;
+return false;
+}
+GCodeError GCodeParser::lastError() const
+{
+return _lastError;
+}
+// ================================================================
+// ОСНОВНОЙ ПАРСЕР
+// ================================================================
+bool GCodeParser::parse(
+const char* line,
+GCodeCommand& command)
+{
+// Сбрасываем результат предыдущего разбора.
+command = {};
+_lastError = GCodeError::None;
+if (line == nullptr)
+return fail(GCodeError::EmptyLine);
+const char* p = line;
+skipSpaces(p);
+if (*p == '\0' || *p == ';')
+return fail(GCodeError::EmptyLine);
+// ------------------------------------------------------------
+// 1. Проверка контрольной суммы
+// ------------------------------------------------------------
+const char* checksumEnd = nullptr;
+if (!validateChecksum(line, checksumEnd))
+return fail(GCodeError::InvalidNumber);
+// Если есть checksum, ограничиваем область разбора.
+const char* lineEnd = checksumEnd;
+// ------------------------------------------------------------
+// 2. Необязательный номер строки N
+// ------------------------------------------------------------
+if (upper(*p) == 'N')
+{
+++p;
+int lineNumber = 0;
+if (!readInteger(p, lineNumber))
+return fail(GCodeError::InvalidNumber);
+if (lineNumber < 0)
+return fail(GCodeError::InvalidNumber);
+skipSpaces(p);
+}
+if (lineEnd != nullptr && p >= lineEnd)
+return fail(GCodeError::InvalidCommand);
+// ------------------------------------------------------------
+// 3. Определение типа команды
+// ------------------------------------------------------------
+const char commandLetter = upper(*p);
+if (commandLetter != 'G' &&
+commandLetter != 'M')
+{
+return fail(GCodeError::InvalidCommand);
+}
+++p;
+int code = 0;
+if (!readInteger(p, code))
+return fail(GCodeError::InvalidNumber);
+// ------------------------------------------------------------
+// 4. Распознавание G-команд
+// ------------------------------------------------------------
+if (commandLetter == 'G')
+{
+switch (code)
+{
+case 0:
+command.type = GCodeType::RapidMove;
+break;
+case 1:
+command.type = GCodeType::LinearMove;
+break;
+case 2:
+command.type = GCodeType::ArcClockwise;
+break;
+case 3:
+command.type = GCodeType::ArcCounterClockwise;
+break;
+case 20:
+command.type = GCodeType::SetInches;
+break;
+case 21:
+command.type = GCodeType::SetMillimeters;
+break;
+case 90:
+command.type =
+GCodeType::SetAbsolutePositioning;
+break;
+case 91:
+command.type =
+GCodeType::SetRelativePositioning;
+break;
+case 92:
+command.type = GCodeType::SetPosition;
+break;
+default:
+return fail(GCodeError::UnsupportedCommand);
+}
+}
+// ------------------------------------------------------------
+// 5. Распознавание M-команд
+// ------------------------------------------------------------
+else
+{
+switch (code)
+{
+case 17:
+command.type = GCodeType::EnableDrivers;
+break;
+case 18:
+command.type = GCodeType::DisableDrivers;
+break;
+case 114:
+command.type = GCodeType::ReportPosition;
+break;
+case 115:
+command.type = GCodeType::ReportController;
+break;
+default:
+return fail(GCodeError::UnsupportedCommand);
+}
+}
+// ------------------------------------------------------------
+// 6. Чтение параметров
+// ------------------------------------------------------------
+while (*p &&
+(lineEnd == nullptr || p < lineEnd))
+{
+skipSpaces(p);
+if (!*p ||
+(lineEnd != nullptr && p >= lineEnd))
+{
+break;
+}
+// Комментарий до конца строки.
+if (*p == ';')
+break;
+// Комментарий в скобках.
+if (*p == '(')
+{
+if (!skipComment(p))
+return fail(GCodeError::InvalidCommand);
+continue;
+}
+// Каждый параметр начинается с буквы.
+if (!std::isalpha(
+static_cast<unsigned char>(*p)))
+{
+return fail(GCodeError::InvalidCommand);
+}
+const char letter = upper(*p);
+++p;
+// --------------------------------------------------------
+// Чтение значения параметра
+// --------------------------------------------------------
+float value = 0.0f;
+if (!readFloat(p, value))
+return fail(GCodeError::InvalidNumber);
+// --------------------------------------------------------
+// Разбор параметров движения
+// --------------------------------------------------------
+switch (letter)
+{
+case 'X':
+if (command.hasX)
+return fail(GCodeError::InvalidCommand);
+command.x = value;
+command.hasX = true;
+break;
+case 'Y':
+if (command.hasY)
+return fail(GCodeError::InvalidCommand);
+command.y = value;
+command.hasY = true;
+break;
+case 'Z':
+if (command.hasZ)
+return fail(GCodeError::InvalidCommand);
+command.z = value;
+command.hasZ = true;
+break;
+case 'F':
+if (command.hasF)
+return fail(GCodeError::InvalidCommand);
+if (value <= 0.0f)
+return fail(GCodeError::InvalidNumber);
+command.feedRate = value;
+command.hasF = true;
+break;
+case 'I':
+if (command.hasI)
+return fail(GCodeError::InvalidCommand);
+command.i = value;
+command.hasI = true;
+break;
+case 'J':
+if (command.hasJ)
+return fail(GCodeError::InvalidCommand);
+command.j = value;
+command.hasJ = true;
+break;
+default:
+return fail(GCodeError::UnsupportedCommand);
+}
+}
+// ------------------------------------------------------------
+// 7. Проверка допустимости параметров для команды
+// ------------------------------------------------------------
+const bool hasCoordinates =
+command.hasX ||
+command.hasY ||
+command.hasZ;
+const bool isArc =
+command.type == GCodeType::ArcClockwise ||
+command.type == GCodeType::ArcCounterClockwise;
+const bool isMotion =
+command.type == GCodeType::RapidMove ||
+command.type == GCodeType::LinearMove;
+const bool isSetPosition =
+command.type == GCodeType::SetPosition;
+if (isMotion || isSetPosition)
+{
+if (!hasCoordinates)
+return fail(GCodeError::InvalidCommand);
+if (command.hasI || command.hasJ)
+return fail(GCodeError::InvalidCommand);
+}
+else if (isArc)
+{
+// Для дуги обязательно смещение центра I или J.
+// X/Y могут отсутствовать для полной окружности.
+if (!command.hasI && !command.hasJ)
+return fail(GCodeError::InvalidCommand);
+}
+else
+{
+// Остальные команды не принимают координаты, F или I/J.
+if (hasCoordinates || command.hasF || command.hasI || command.hasJ)
+return fail(GCodeError::InvalidCommand);
+}
+// ------------------------------------------------------------
+// 8. Успешный разбор
+// ------------------------------------------------------------
+_lastError = GCodeError::None;
+return true;
+}
+}
+
+
+========== FILE: src\system\controller.cpp ==========
+#include "system/controller.h"
+
+namespace KB::System
+{
+    Controller::Controller()
+        : _state(ControllerState::Initializing),
+          _lastError(ControllerError::None)
+    {
+    }
+
+    void Controller::initialize()
+    {
+        _lastError = ControllerError::None;
+        _state = ControllerState::Idle;
+    }
+
+    ControllerState Controller::state() const
+    {
+        return _state;
+    }
+
+    ControllerError Controller::lastError() const
+    {
+        return _lastError;
+    }
+
+    bool Controller::setState(ControllerState newState)
+    {
+        // После аварии обычной сменой состояния
+        // возвращаться в рабочий режим запрещено.
+        if (_state == ControllerState::Alarm &&
+            newState != ControllerState::Idle)
+        {
+            return false;
+        }
+
+        if (_state == ControllerState::Fault &&
+            newState != ControllerState::Initializing)
+        {
+            return false;
+        }
+
+        _state = newState;
+        return true;
+    }
+
+    void Controller::setError(ControllerError error)
+    {
+        _lastError = error;
+        _state = ControllerState::Fault;
+    }
+
+    void Controller::clearError()
+    {
+        _lastError = ControllerError::None;
+
+        if (_state == ControllerState::Fault)
+        {
+            _state = ControllerState::Idle;
+        }
+    }
+
+    bool Controller::canMove() const
+    {
+        return _state == ControllerState::Idle;
+    }
+}
+
+
+========== FILE: include\motion\motion_event.h ==========
+#pragma once
+
+#include <stdint.h>
+
+namespace KB::Motion
+{
+    /// <summary>
+    /// Одно синхронизированное событие движения.
+    ///
+    /// axisMask:
+    /// bit 0 = X
+    /// bit 1 = Y
+    /// bit 2 = Z
+    ///
+    /// intervalUs — время от предыдущего события
+    /// (для первого события — от начала движения).
+    /// </summary>
+    struct MotionEvent
+    {
+        uint8_t axisMask = 0;
+
+        uint32_t intervalUs = 0;
+
+        uint32_t stepIndex = 0;
+
+        uint64_t timestampUs = 0;
+
+        double distanceMm = 0.0;
+
+        double velocityMmPerSecond = 0.0;
+
+        bool valid = false;
+    };
+}
+
+
+========== FILE: include\motion\motion_executor.h ==========
+#pragma once
+
+#include <stdint.h>
+
+namespace KB::Motion
+{
+    class MotionExecutor
+    {
+    public:
+        virtual ~MotionExecutor() = default;
+
+        virtual bool initialize() = 0;
+
+        // Устанавливает направления всех осей.
+        virtual void setDirections(
+            const bool directions[3]
+        ) = 0;
+
+        // Формирует один синхронный шаговый импульс.
+        // Маска: бит 0 — X, бит 1 — Y, бит 2 — Z.
+        virtual void step(uint8_t axisMask) = 0;
+
+        // Ожидание между шагами, микросекунды.
+        virtual void waitMicroseconds(
+            uint32_t duration
+        ) = 0;
+
+        // Немедленно прекращает выдачу STEP.
+        virtual void stop() = 0;
+    };
+}
+
+
+========== FILE: include\motion\esp32_timer_motion_executor.h ==========
+#pragma once
+
+#include <Arduino.h>
+#include <atomic>
+#include <stdint.h>
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+
+#include "config/machine_config.h"
+#include "motion/motion_event.h"
+#include "motion/motion_event_executor.h"
+
+namespace KB::Motion
+{
+   // ������������� �� ������ API ESP32.
+// � ���������� ������������� ����� ����� �������.
+using TimerExecutorState = MotionExecutorState;
+using TimerExecutorError = MotionExecutorError;
+
+    class Esp32TimerMotionExecutor : public IMotionEventExecutor
+    {
+    public:
+        static constexpr uint32_t QUEUE_SIZE = 128;
+        static constexpr uint32_t QUEUE_MASK = QUEUE_SIZE - 1;
+
+        // Маска кольцевой очереди корректна только для степени двойки.
+        static_assert(QUEUE_SIZE >= 2 &&
+                      (QUEUE_SIZE & (QUEUE_SIZE - 1)) == 0,
+            "Timer queue size must be a power of two");
+
+        static constexpr uint32_t TIMER_FREQUENCY_HZ = 1000000;
+        static constexpr uint32_t STEP_PULSE_WIDTH_US =
+            KB::Config::Machine::STEP_PULSE_US;
+
+        Esp32TimerMotionExecutor() = default;
+
+        bool initialize() override;
+
+        // Добавить событие в очередь.
+        bool enqueue(const MotionEvent& event)
+override;
+
+        // Сообщить, что новых событий больше не будет.
+        void finishInput() override;
+
+        // Запустить подготовленную последовательность.
+        bool start(const bool directions[3]) override;
+
+        // Программная остановка.
+        void abort() override;
+
+        // Подготовить исполнитель к новому перемещению.
+        // Вызывать только после завершения предыдущего движения.
+        bool reset() override;
+
+        TimerExecutorState state() const override;
+        TimerExecutorError lastError() const override;
+        uint32_t queuedEvents() const override;
+
+    private:
+        struct QueueEvent
+        {
+            uint8_t axisMask = 0;
+            uint32_t intervalUs = 0;
+        };
+
+        QueueEvent _queue[QUEUE_SIZE];
+
+        // SPSC ring buffer.
+        std::atomic<uint32_t> _head{0};
+        std::atomic<uint32_t> _tail{0};
+
+        // Защита общего состояния между основным потоком и ISR.
+        mutable portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+
+        volatile TimerExecutorState _state =
+            TimerExecutorState::Uninitialized;
+
+        volatile TimerExecutorError _error =
+            TimerExecutorError::None;
+
+        volatile bool _inputFinished = false;
+        volatile bool _pulseActive = false;
+        volatile uint8_t _activeAxisMask = 0;
+
+        bool _initialized = false;
+
+        // Абсолютный момент следующего фронта STEP.
+        uint64_t _nextStepDeadlineUs = 0;
+
+        bool IRAM_ATTR popEvent(QueueEvent& event);
+
+        void IRAM_ATTR setStepPins(uint8_t axisMask);
+        void IRAM_ATTR clearStepPins(uint8_t axisMask);
+
+        void IRAM_ATTR scheduleAlarmFromISR(uint32_t delayUs);
+        void IRAM_ATTR scheduleAlarmAtISR(uint64_t deadlineUs);
+
+        static bool IRAM_ATTR timerCallback(void* argument);
+
+        bool IRAM_ATTR handleTimerInterrupt();
+
+        void IRAM_ATTR setFaultFromISR(TimerExecutorError error);
+
+        void IRAM_ATTR stopTimerFromISR();
+    };
+}
+
+
+========== FILE: include\motion\motion_event_executor.h ==========
+#pragma once
+#include <stdint.h>
+#include "motion/motion_event.h"
+namespace KB {
+namespace Motion {
+// ����� ��������� ����������� ����������� ������� ��������.
+enum class MotionExecutorState : uint8_t
+{
+Uninitialized = 0,
+Idle,
+Running,
+Completed,
+Aborted,
+Fault
+};
+// ����� ������ ����������� �����������.
+enum class MotionExecutorError : uint8_t
+{
+None = 0,
+TimerInitializationFailed,
+InterruptRegistrationFailed,
+QueueFull,
+InvalidEvent,
+BufferUnderrun,
+TimerStartFailed,
+TimingOverrun,
+InvalidState
+};
+// �������� ���������� ���������� ������� ��������.
+//
+// Core ��������� MotionEvent � ������� �� �����������.
+// ���������� ��������� �������������� ��������� �������,
+// �������, STEP/DIR � ������������� � ������������.
+class IMotionEventExecutor
+{
+public:
+virtual ~IMotionEventExecutor() {}
+virtual bool initialize() = 0;
+virtual bool enqueue(const MotionEvent& event) = 0;
+virtual void finishInput() = 0;
+virtual bool start(const bool directions[3]) = 0;
+virtual void abort() = 0;
+virtual bool reset() = 0;
+virtual MotionExecutorState state() const = 0;
+virtual MotionExecutorError lastError() const = 0;
+virtual uint32_t queuedEvents() const = 0;
+};
+} // namespace Motion
+} // namespace KB
+
+
+========== FILE: include\motion\motion_engine.h ==========
+#pragma once
+
+#include <stdint.h>
+
+#include "motion/motion_types.h"
+#include "motion/motion_event.h"
+#include "motion/motion_planner.h"
+#include "motion/motion_profile.h"
+
+namespace KB::Motion
+{
+    // Состояние генератора траектории.
+    enum class MotionEngineState : uint8_t
+    {
+        Idle = 0,
+        Ready,
+        Running,
+        Completed,
+        Aborted,
+        Fault
+    };
+
+    // Ошибки генератора траектории.
+    enum class MotionEngineError : uint8_t
+    {
+        None = 0,
+        InvalidCommand,
+        PlannerFailed,
+        ProfileFailed,
+        InvalidEvent,
+        TimingOverflow,
+        InternalError
+    };
+
+    class MotionEngine
+    {
+    public:
+        MotionEngine() = default;
+
+        // Подготавливает перемещение от текущей позиции к целевой.
+        bool prepare(
+            const Position& current,
+            const MotionCommand& command);
+
+        // Возвращает следующее событие движения.
+        // Вызывается из основного потока, не из ISR.
+        bool nextEvent(MotionEvent& event);
+
+        // Получает направления движения осей.
+        // Доступно после успешной подготовки плана.
+        bool getDirections(bool directions[3]) const;
+
+        // Прерывает генерацию событий.
+        void abort();
+
+        // Текущее состояние.
+        MotionEngineState state() const;
+
+        // Последняя ошибка.
+        MotionEngineError lastError() const;
+
+        // Общее количество событий STEP.
+        uint32_t totalSteps() const;
+
+        // Количество уже сформированных событий.
+        // Это не количество физически исполненных шагов.
+        uint32_t completedSteps() const;
+
+        // Расчётное время перемещения в секундах.
+        double totalTimeSeconds() const;
+
+        // Геометрическая длина перемещения в миллиметрах.
+        double totalDistanceMm() const;
+
+    private:
+        MotionPlanner _planner;
+        MotionProfile _profile;
+        MotionPlan _plan;
+
+        MotionEngineState _state =
+            MotionEngineState::Idle;
+
+        MotionEngineError _lastError =
+            MotionEngineError::None;
+
+        uint64_t _previousTimestampUs = 0;
+
+        bool fail(MotionEngineError error);
+    };
+}
+
+
+========== FILE: include\motion\motion_planner.h ==========
+#pragma once
+
+#include <stdint.h>
+
+#include "motion/motion_types.h"
+
+namespace KB::Motion
+{
+    class MotionPlanner
+    {
+    public:
+        // Рассчитывает перемещение от current до target.
+        // Не управляет GPIO и не включает драйверы.
+        bool prepare(
+            const Position& current,
+            const MotionCommand& command,
+            MotionPlan& plan
+        ) const;
+
+        // Формирует следующую маску шагов DDA.
+        // Бит 0 — X, бит 1 — Y, бит 2 — Z.
+        // false означает, что все шаги уже сформированы.
+        bool nextStepMask(
+            MotionPlan& plan,
+            uint8_t& axisMask
+        ) const;
+    };
+}
+
+
+========== FILE: include\config\pins.h ==========
+#pragma once
+
+#include <Arduino.h>
+
+namespace KB::Config::Pins
+{
+    // ========================================================
+    // Шаговые сигналы осей X, Y, Z.
+    // Соответствуют рабочей распиновке KB CNC v2.3.
+    // ========================================================
+
+    inline constexpr uint8_t STEP_X = 4;
+    inline constexpr uint8_t STEP_Y = 5;
+    inline constexpr uint8_t STEP_Z = 6;
+
+    // ========================================================
+    // Направление движения осей X, Y, Z.
+    // ========================================================
+
+    inline constexpr uint8_t DIR_X = 9;
+    inline constexpr uint8_t DIR_Y = 10;
+    inline constexpr uint8_t DIR_Z = 11;
+
+    // ========================================================
+    // Общее разрешение драйверов.
+    // Активный уровень — HIGH.
+    // ========================================================
+
+    inline constexpr uint8_t ENABLE = 8;
+    inline constexpr uint8_t ENABLE_ON = HIGH;
+    inline constexpr uint8_t ENABLE_OFF = LOW;
+
+    // Массивы для универсального доступа по номеру оси:
+    // 0 — X, 1 — Y, 2 — Z.
+    inline constexpr uint8_t STEP[3] = {
+        STEP_X, STEP_Y, STEP_Z
+    };
+
+    inline constexpr uint8_t DIR[3] = {
+        DIR_X, DIR_Y, DIR_Z
+    };
+
+    inline constexpr bool DIR_INVERT[3] = {
+        false, false, false
+    };
+}
+
+========== PLATFORM DEPENDENCIES ==========
+C:\Projects\KB_CNC_FAMILY\src\main.cpp:11: #include "motion/esp32_timer_motion_executor.h"
+C:\Projects\KB_CNC_FAMILY\src\main.cpp:53: static Esp32TimerMotionExecutor timerExecutor;
+C:\Projects\KB_CNC_FAMILY\src\main.cpp:163: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\main.cpp:764: Serial.println("MCU:ESP32-S3");
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp:17: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp:37: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp:42: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp:67: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\drivers\driver_manager.cpp:85: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:1: #include "motion/esp32_motion_executor.h"
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:10: bool Esp32MotionExecutor::initialize()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:17: digitalWrite(KB::Config::Pins::STEP[axis], LOW);
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:18: digitalWrite(KB::Config::Pins::DIR[axis], LOW);
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:24: void Esp32MotionExecutor::setDirections(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:37: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:48: void Esp32MotionExecutor::step(uint8_t axisMask)
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:56: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:72: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:80: void Esp32MotionExecutor::waitMicroseconds(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:90: void Esp32MotionExecutor::stop()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_motion_executor.cpp:95: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:1: #include "motion/esp32_timer_motion_executor.h"
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:29: inline uint32_t IRAM_ATTR axisMaskToGpio(uint8_t mask)
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:41: bool KB::Motion::Esp32TimerMotionExecutor::initialize()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:49: digitalWrite(KB::Config::Pins::STEP[axis], LOW);
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:50: digitalWrite(KB::Config::Pins::DIR[axis], LOW);
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:108: bool KB::Motion::Esp32TimerMotionExecutor::enqueue(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:166: void KB::Motion::Esp32TimerMotionExecutor::finishInput()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:181: bool IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:182: KB::Motion::Esp32TimerMotionExecutor::popEvent(QueueEvent& event)
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:200: bool KB::Motion::Esp32TimerMotionExecutor::start(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:213: digitalWrite(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:308: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:309: KB::Motion::Esp32TimerMotionExecutor::setStepPins(uint8_t mask)
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:313: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:314: KB::Motion::Esp32TimerMotionExecutor::clearStepPins(uint8_t mask)
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:321: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:322: KB::Motion::Esp32TimerMotionExecutor::stopTimerFromISR()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:333: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:334: KB::Motion::Esp32TimerMotionExecutor::scheduleAlarmFromISR(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:357: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:358: KB::Motion::Esp32TimerMotionExecutor::scheduleAlarmAtISR(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:386: void IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:387: KB::Motion::Esp32TimerMotionExecutor::setFaultFromISR(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:400: bool IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:401: KB::Motion::Esp32TimerMotionExecutor::timerCallback(
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:405: static_cast<Esp32TimerMotionExecutor*>(argument);
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:413: bool IRAM_ATTR
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:414: KB::Motion::Esp32TimerMotionExecutor::handleTimerInterrupt()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:474: void KB::Motion::Esp32TimerMotionExecutor::abort()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:495: bool KB::Motion::Esp32TimerMotionExecutor::reset()
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:534: KB::Motion::Esp32TimerMotionExecutor::state() const
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:542: KB::Motion::Esp32TimerMotionExecutor::lastError() const
+C:\Projects\KB_CNC_FAMILY\src\motion\esp32_timer_motion_executor.cpp:550: KB::Motion::Esp32TimerMotionExecutor::queuedEvents() const
+C:\Projects\KB_CNC_FAMILY\src\motion\motion_profile.cpp:180: std::clamp(distanceMm, 0.0, _distance);
+C:\Projects\KB_CNC_FAMILY\src\motion\motion_profile.cpp:214: std::clamp(distanceMm, 0.0, _distance);
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:10: inline constexpr int AXIS_COUNT = 3;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:18: inline constexpr float MOTOR_FULL_STEPS = 200.0f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:22: inline constexpr float MICROSTEP = 32.0f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:25: inline constexpr float SCREW_LEAD_MM = 1.75f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:37: inline constexpr float STEPS_PER_MM =
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:42: inline constexpr float STEPS_PER_MM_AXIS[AXIS_COUNT] =
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:55: inline constexpr float MAX_FEED = 100.0f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:58: inline constexpr float ACCELERATION = 30.0f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:61: inline constexpr float MIN_SPEED = 1.0f;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:68: inline constexpr unsigned int STEP_PULSE_US = 5;
+C:\Projects\KB_CNC_FAMILY\include\config\machine_config.h:71: inline constexpr unsigned int DIR_SETUP_US = 5;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:12: inline constexpr uint8_t STEP_X = 4;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:13: inline constexpr uint8_t STEP_Y = 5;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:14: inline constexpr uint8_t STEP_Z = 6;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:20: inline constexpr uint8_t DIR_X = 9;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:21: inline constexpr uint8_t DIR_Y = 10;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:22: inline constexpr uint8_t DIR_Z = 11;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:29: inline constexpr uint8_t ENABLE = 8;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:30: inline constexpr uint8_t ENABLE_ON = HIGH;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:31: inline constexpr uint8_t ENABLE_OFF = LOW;
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:35: inline constexpr uint8_t STEP[3] = {
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:39: inline constexpr uint8_t DIR[3] = {
+C:\Projects\KB_CNC_FAMILY\include\config\pins.h:43: inline constexpr bool DIR_INVERT[3] = {
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_motion_executor.h:7: class Esp32MotionExecutor final : public MotionExecutor
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:7: #include <freertos/FreeRTOS.h>
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:8: #include <freertos/portmacro.h>
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:16: // ������������� �� ������ API ESP32.
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:21: class Esp32TimerMotionExecutor : public IMotionEventExecutor
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:36: Esp32TimerMotionExecutor() = default;
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:71: std::atomic<uint32_t> _head{0};
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:72: std::atomic<uint32_t> _tail{0};
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:75: mutable portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:92: bool IRAM_ATTR popEvent(QueueEvent& event);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:94: void IRAM_ATTR setStepPins(uint8_t axisMask);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:95: void IRAM_ATTR clearStepPins(uint8_t axisMask);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:97: void IRAM_ATTR scheduleAlarmFromISR(uint32_t delayUs);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:98: void IRAM_ATTR scheduleAlarmAtISR(uint64_t deadlineUs);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:100: static bool IRAM_ATTR timerCallback(void* argument);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:102: bool IRAM_ATTR handleTimerInterrupt();
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:104: void IRAM_ATTR setFaultFromISR(TimerExecutorError error);
+C:\Projects\KB_CNC_FAMILY\include\motion\esp32_timer_motion_executor.h:106: void IRAM_ATTR stopTimerFromISR();
+
+========== GIT STATUS ==========
+Git repository not initialized

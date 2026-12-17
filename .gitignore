@@ -1,0 +1,31 @@
+﻿# PlatformIO
+.pio/
+.vscode/
+
+# Логи сборки
+build-*.log
+*-log.txt
+*.log
+
+# Сборки тестов
+tests/build/
+tests/*.exe
+
+# Бэкапы
+backup_patch*/
+_backup/
+*.bak
+*.bak_001
+*.bak_002
+*.bak_003
+*_backup/
+
+# Visual Studio
+.vs/
+
+# PlatformIO backup
+platformio.ini.*-backup
+platformio.pio
+
+# Информационные дампы
+cnc-info-dump.txt
